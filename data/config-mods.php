@@ -41,6 +41,13 @@ return [
 	// Enable or disable inline display of FreshRSS user labels on articles in feed views.
 	'show_entry_labels' => true,
 
+	// Automatically mark all YouTube Shorts videos as read upon reception.
+	'mark_all_shorts_read' => false,
+
+	// List of YouTube channels whose Shorts are automatically marked as read upon reception.
+	// Supports channel names (case-insensitive), YouTube channel IDs (UC...), @handles, URLs, or FreshRSS feed IDs.
+	'mark_shorts_read_channels' => [],
+
 	// Enable or disable API request logging in data/cache/youtube_api.log
 	'logging_enabled' => true,
 
