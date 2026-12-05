@@ -103,6 +103,19 @@ class FreshRSS_FreshRSSmods {
 		return isset($cfg['show_entry_labels']) ? (bool)$cfg['show_entry_labels'] : true;
 	}
 
+	public static function isMarkAllShortsReadEnabled(): bool {
+		$cfg = self::loadConfig();
+		return isset($cfg['mark_all_shorts_read']) ? (bool)$cfg['mark_all_shorts_read'] : false;
+	}
+
+	/** @return array<int|string, mixed> */
+	public static function getMarkShortsReadChannels(): array {
+		$cfg = self::loadConfig();
+		return (isset($cfg['mark_shorts_read_channels']) && is_array($cfg['mark_shorts_read_channels']))
+			? $cfg['mark_shorts_read_channels']
+			: [];
+	}
+
 	public static function getProxyKey(): string {
 		$cfg = self::loadConfig();
 		return (!empty($cfg['proxy_key']) && is_string($cfg['proxy_key'])) ? $cfg['proxy_key'] : 'key';
@@ -1281,5 +1294,90 @@ class FreshRSS_FreshRSSmods {
 		}
 		$html .= '</span>';
 		return $html;
+	}
+
+	/**
+	 * Determine whether a FreshRSS entry is a YouTube Short.
+	 */
+	public static function isYoutubeShort(FreshRSS_Entry $entry): bool {
+		$link = $entry->link();
+		$guid = $entry->guid();
+		if (self::extractVideoId($link) === null && self::extractVideoId($guid) === null) {
+			return false;
+		}
+		if (stripos($link, '/shorts/') !== false || stripos($guid, '/shorts/') !== false) {
+			return true;
+		}
+		return preg_match('/(?:^|\s)#shorts\b/i', $entry->title()) === 1;
+	}
+
+	/**
+	 * Check whether an entry's feed matches any channel entry in the configured list.
+	 *
+	 * @param FreshRSS_Entry $entry
+	 * @param array<int|string, mixed> $channels
+	 * @return bool
+	 */
+	public static function matchesChannel(FreshRSS_Entry $entry, array $channels): bool {
+		if (empty($channels)) {
+			return false;
+		}
+		$feed = $entry->feed();
+		if ($feed === null) {
+			return false;
+		}
+
+		$feedId = $feed->id();
+		$feedName = mb_strtolower(trim($feed->name(true)), 'UTF-8');
+		$feedNameEscaped = mb_strtolower(trim($feed->name(false)), 'UTF-8');
+		$feedUrl = mb_strtolower($feed->url(), 'UTF-8');
+		$feedWebsite = mb_strtolower($feed->website(), 'UTF-8');
+
+		foreach ($channels as $channel) {
+			if (is_int($channel)) {
+				if ($channel > 0 && $channel === $feedId) {
+					return true;
+				}
+				continue;
+			}
+			if (!is_string($channel)) {
+				continue;
+			}
+			$needle = mb_strtolower(trim($channel), 'UTF-8');
+			if ($needle === '') {
+				continue;
+			}
+			if (ctype_digit($needle) && (int)$needle === $feedId) {
+				return true;
+			}
+			if ($needle === $feedName || $needle === $feedNameEscaped) {
+				return true;
+			}
+			if ($needle === $feedUrl || $needle === $feedWebsite) {
+				return true;
+			}
+			if ((str_starts_with($needle, 'uc') && strlen($needle) >= 20) || str_starts_with($needle, '@')) {
+				if (($feedUrl !== '' && str_contains($feedUrl, $needle)) || ($feedWebsite !== '' && str_contains($feedWebsite, $needle))) {
+					return true;
+				}
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Determine whether a YouTube Short entry should be automatically marked as read.
+	 */
+	public static function shouldMarkShortAsRead(FreshRSS_Entry $entry): bool {
+		$markAll = self::isMarkAllShortsReadEnabled();
+		$channels = $markAll ? [] : self::getMarkShortsReadChannels();
+		if (!$markAll && empty($channels)) {
+			return false;
+		}
+		if (!self::isYoutubeShort($entry)) {
+			return false;
+		}
+		return $markAll || self::matchesChannel($entry, $channels);
 	}
 }
