@@ -963,6 +963,10 @@ class FreshRSS_Entry extends Minz_Model {
 				$this->_isRead(true);
 				Minz_ExtensionManager::callHook(Minz_HookType::EntryAutoRead, $this, 'same_guid_in_category');
 			}
+			if (!$this->isRead() && FreshRSS_FreshRSSmods::shouldMarkShortAsRead($this)) {
+				$this->_isRead(true);
+				Minz_ExtensionManager::callHook(Minz_HookType::EntryAutoRead, $this, 'youtube_short');
+			}
 		}
 		FreshRSS_Context::userConf()->applyFilterActions($this);
 		$feed->category()?->applyFilterActions($this);
