@@ -15,15 +15,36 @@ class FreshRSS_FreshRSSmods {
 	public static bool $cache_changed = false;
 	public static bool $circuit_broken = false;
 	private static bool $shutdown_registered = false;
+	private static bool $recent_batch_attempted = false;
+	private static int $cache_file_mtime = 0;
+	private static int $cache_file_size = -1;
+	/** @var array<string, true> */
+	private static array $deleted_cache_keys = [];
+	/** @var list<array{type:string,value:int|string}>|null */
+	private static ?array $normalized_channels = null;
 	public static ?string $watchTime = null;
-	/** @var array<string, array<int, string>>|null */
+	/** @var array<string, list<string>>|null */
 	public static ?array $entryLabels = null;
+	private static ?bool $hasLabels = null;
 
 	// Reusable cURL handles for keep-alive connection pooling
 	private static ?\CurlHandle $apiCurl = null;
 	private static ?\CurlHandle $thumbCurl = null;
+	private static int $thumb_failures = 0;
+	private static int $thumb_checks = 0;
+	private static float $thumb_time_spent = 0.0;
+	/** @var array<string, int|false> */
+	private static array $parsed_timestamps = [];
+	/** @var array<string, string> */
+	private static array $proxy_url_cache = [];
 
 	public const array ZERO_DURATIONS = ['0:00', '00:00', '0:0'];
+	private const int MAX_THUMB_FAILURES = 2;
+	private const int MAX_THUMB_CHECKS_PER_REQUEST = 15;
+	private const float MAX_THUMB_TIME_BUDGET = 3.0;
+	private const int MAX_ENTRY_LABELS_CACHE = 500;
+	private const int MAX_PROXY_URL_CACHE = 500;
+	private const int MAX_TIMESTAMP_CACHE = 500;
 
 	// Mod configuration loaded exclusively from config-mods.php
 	/** @var array<string, mixed>|null */
@@ -197,6 +218,23 @@ class FreshRSS_FreshRSSmods {
 		return dirname(__DIR__, 2) . '/data/cache/youtube_api.log';
 	}
 
+	public static function getWatchTimeFile(): string {
+		$suffix = '';
+		if (class_exists('Minz_User', false)) {
+			$user = Minz_User::name();
+			if ($user !== null && $user !== '') {
+				$suffix = '_' . substr(hash('sha256', $user), 0, 12);
+			}
+		}
+		if (defined('CACHE_PATH')) {
+			return CACHE_PATH . '/youtube_watchtime' . $suffix . '.json';
+		}
+		if (defined('DATA_PATH')) {
+			return DATA_PATH . '/cache/youtube_watchtime' . $suffix . '.json';
+		}
+		return dirname(__DIR__, 2) . '/data/cache/youtube_watchtime' . $suffix . '.json';
+	}
+
 	// ==========================================
 	// CACHE MANAGEMENT (Leak-Proof & Atomic)
 	// ==========================================
@@ -212,6 +250,11 @@ class FreshRSS_FreshRSSmods {
 			$fp = @fopen($file, 'rb');
 			if ($fp !== false) {
 				$locked = flock($fp, LOCK_SH);
+				$stat = fstat($fp);
+				if (is_array($stat)) {
+					self::$cache_file_mtime = (int)$stat['mtime'];
+					self::$cache_file_size = (int)$stat['size'];
+				}
 				$raw = stream_get_contents($fp);
 				if ($locked) {
 					flock($fp, LOCK_UN);
@@ -220,6 +263,9 @@ class FreshRSS_FreshRSSmods {
 				$decoded = (is_string($raw) && $raw !== '') ? json_decode($raw, true) : null;
 				self::$cache = is_array($decoded) ? $decoded : [];
 			}
+		} else {
+			self::$cache_file_mtime = 0;
+			self::$cache_file_size = 0;
 		}
 
 		if (!is_array(self::$cache)) {
@@ -248,6 +294,82 @@ class FreshRSS_FreshRSSmods {
 		return (is_string($val) || is_int($val) || is_float($val)) ? (string)$val : $default;
 	}
 
+	/**
+	 * Check whether a cache entry contains video metadata (duration, premiere, or API error).
+	 */
+	private static function hasVideoDetails(mixed $item): bool {
+		return is_array($item) && (
+			array_key_exists('duration', $item)
+			|| !empty($item['premiere'])
+			|| !empty($item['api_error'])
+		);
+	}
+
+	/**
+	 * Check whether a cache entry has video metadata that has not expired.
+	 */
+	private static function isCacheEntryFresh(mixed $item, int $now, int $ttlNormal, int $ttlShort, int $ttlError): bool {
+		if (!self::hasVideoDetails($item) || !is_array($item)) {
+			return false;
+		}
+		$age = $now - self::toInt($item['timestamp'] ?? 0);
+		$ttl = self::getItemTtl($item, $ttlNormal, $ttlShort, $ttlError);
+		return $age < $ttl;
+	}
+
+	/**
+	 * Fetch YouTube video IDs from recent entries using EntryDAO::listWhere().
+	 *
+	 * @return list<string>
+	 */
+	private static function fetchRecentVideoIds(int $limit, bool $unreadOnly = false): array {
+		if ($limit <= 0 || !class_exists('FreshRSS_Factory', false)) {
+			return [];
+		}
+
+		$vids = [];
+		try {
+			$entryDAO = FreshRSS_Factory::createEntryDao();
+			$state = ($unreadOnly && class_exists('FreshRSS_Entry', false))
+				? FreshRSS_Entry::STATE_NOT_READ
+				: (class_exists('FreshRSS_Entry', false) ? FreshRSS_Entry::STATE_ALL : 0);
+			foreach ($entryDAO->listWhere('a', 0, state: $state, limit: $limit) as $entry) {
+				if ($entry instanceof FreshRSS_Entry) {
+					$vid = self::extractVideoId($entry->link()) ?? self::extractVideoId($entry->guid());
+					if ($vid !== null) {
+						$vids[$vid] = true;
+					}
+				}
+			}
+		} catch (\Throwable) {
+			return [];
+		}
+
+		return array_keys($vids);
+	}
+
+	/**
+	 * Determine the effective TTL in seconds for a cache row.
+	 *
+	 * @param array<mixed, mixed> $item
+	 */
+	private static function getItemTtl(array $item, int $ttlNormal, int $ttlShort, int $ttlError): int {
+		if (!empty($item['api_error'])) {
+			return $ttlError;
+		}
+		$dur = $item['duration'] ?? null;
+		if (
+			$dur === false
+			|| !empty($item['premiere'])
+			|| (!empty($item['liveBroadcastContent']) && $item['liveBroadcastContent'] === 'upcoming')
+			|| !empty($item['scheduledStartTime'])
+			|| (is_string($dur) && in_array($dur, self::ZERO_DURATIONS, true))
+		) {
+			return $ttlShort;
+		}
+		return $ttlNormal;
+	}
+
 	public static function pruneCache(int $max_items = 0): void {
 		if (!is_array(self::$cache)) {
 			return;
@@ -255,15 +377,31 @@ class FreshRSS_FreshRSSmods {
 		if ($max_items <= 0) {
 			$max_items = self::getCacheMaxItems();
 		}
-		if (count(self::$cache) > $max_items) {
-			$cleanups = self::$cache['__last_cleanup'] ?? null;
-			unset(self::$cache['__last_cleanup']);
 
-			uasort(self::$cache, static fn($a, $b) => self::toInt(is_array($a) ? ($a['timestamp'] ?? 0) : 0) <=> self::toInt(is_array($b) ? ($b['timestamp'] ?? 0) : 0));
-			self::$cache = array_slice(self::$cache, -$max_items, null, true);
+		// Fast path: cache cannot exceed max_items (plus internal __ metadata keys)
+		if (count(self::$cache) <= $max_items) {
+			return;
+		}
 
-			if ($cleanups !== null) {
-				self::$cache['__last_cleanup'] = $cleanups;
+		// Skip internal metadata keys (e.g. __last_cleanup, __watch_time)
+		$timestamps = [];
+		foreach (self::$cache as $key => $row) {
+			$keyStr = (string)$key;
+			if (str_starts_with($keyStr, '__')) {
+				continue;
+			}
+			$timestamps[$keyStr] = self::toInt(is_array($row) ? ($row['timestamp'] ?? 0) : 0);
+		}
+
+		if (count($timestamps) > $max_items) {
+			asort($timestamps, SORT_NUMERIC);
+			$toRemove = count($timestamps) - $max_items;
+			foreach ($timestamps as $prunedKey => $_ts) {
+				if ($toRemove-- <= 0) {
+					break;
+				}
+				unset(self::$cache[$prunedKey]);
+				self::$deleted_cache_keys[(string)$prunedKey] = true;
 			}
 			self::$cache_changed = true;
 		}
@@ -287,27 +425,23 @@ class FreshRSS_FreshRSSmods {
 		$ttl_error = self::getTtlError();
 
 		foreach (self::$cache as $key => $row) {
-			if ($key === '__last_cleanup' || str_starts_with((string)$key, '__')) {
+			$keyStr = (string)$key;
+			if (str_starts_with($keyStr, '__')) {
 				continue;
 			}
 			if (!is_array($row) || empty($row['timestamp'])) {
 				unset(self::$cache[$key]);
+				self::$deleted_cache_keys[$keyStr] = true;
 				self::$cache_changed = true;
 				continue;
 			}
 
 			$age = $now - self::toInt($row['timestamp']);
-			$is_error = !empty($row['api_error']);
-			$is_not_found = isset($row['duration']) && $row['duration'] === false;
-			$is_premiere = !empty($row['premiere']);
-			$is_live = !empty($row['liveBroadcastContent']) && $row['liveBroadcastContent'] === 'upcoming';
-			$has_sched = !empty($row['scheduledStartTime']);
-			$is_zero = isset($row['duration']) && in_array($row['duration'], self::ZERO_DURATIONS, true);
-
-			$ttl = $is_error ? $ttl_error : (($is_not_found || $is_premiere || $is_live || $has_sched || $is_zero) ? $ttl_short : $ttl_normal);
+			$ttl = self::getItemTtl($row, $ttl_normal, $ttl_short, $ttl_error);
 
 			if ($age > $ttl) {
 				unset(self::$cache[$key]);
+				self::$deleted_cache_keys[$keyStr] = true;
 				self::$cache_changed = true;
 			}
 		}
@@ -317,6 +451,26 @@ class FreshRSS_FreshRSSmods {
 
 		self::$cache['__last_cleanup'] = $now;
 		self::$cache_changed = true;
+	}
+
+	private static function writeFileAtomic(string $file, string $contents): bool {
+		$dir = dirname($file);
+		if (!is_dir($dir)) {
+			@mkdir($dir, 0777, true);
+		}
+		$tmpFile = $file . '.tmp.' . getmypid() . '.' . mt_rand(1000, 999999);
+		$fp = @fopen($tmpFile, 'wb');
+		if ($fp === false) {
+			return false;
+		}
+		$written = fwrite($fp, $contents);
+		$flushed = ($written !== false && $written === strlen($contents)) && fflush($fp);
+		fclose($fp);
+		if (!$flushed || !@rename($tmpFile, $file)) {
+			@unlink($tmpFile);
+			return false;
+		}
+		return true;
 	}
 
 	public static function saveCache(): void {
@@ -330,42 +484,84 @@ class FreshRSS_FreshRSSmods {
 			@mkdir($dir, 0777, true);
 		}
 
-		$fp = @fopen($file, 'c+');
-		if ($fp === false) {
+		$lockFp = @fopen($file . '.lock', 'c+');
+		if ($lockFp === false) {
 			return;
 		}
 
-		$locked = flock($fp, LOCK_EX);
-		$onDiskRaw = stream_get_contents($fp);
-		if (is_string($onDiskRaw) && $onDiskRaw !== '') {
-			$onDisk = json_decode($onDiskRaw, true);
-			if (is_array($onDisk)) {
-				foreach ($onDisk as $k => $v) {
-					if (!isset(self::$cache[$k])) {
-						self::$cache[$k] = $v;
+		$locked = flock($lockFp, LOCK_EX);
+		clearstatcache(true, $file);
+		$stat = is_file($file) ? @stat($file) : false;
+		$diskUnchanged = (
+			($stat === false && self::$cache_file_size <= 0)
+			|| (is_array($stat) && self::$cache_file_size >= 0 && (
+				((int)$stat['size'] === 0 && self::$cache_file_size === 0)
+				|| ((int)$stat['mtime'] === self::$cache_file_mtime && (int)$stat['size'] === self::$cache_file_size)
+			))
+		);
+		if (!$diskUnchanged && is_array($stat)) {
+			$onDiskRaw = @file_get_contents($file);
+			if (is_string($onDiskRaw) && $onDiskRaw !== '') {
+				$onDisk = json_decode($onDiskRaw, true);
+				if (is_array($onDisk)) {
+					foreach ($onDisk as $k => $v) {
+						$keyStr = (string)$k;
+						if (isset(self::$deleted_cache_keys[$keyStr])) {
+							continue;
+						}
+						if (!isset(self::$cache[$k])) {
+							self::$cache[$k] = $v;
+						} elseif (!str_starts_with($keyStr, '__') && is_array($v) && is_array(self::$cache[$k])) {
+							$diskTs = self::toInt($v['timestamp'] ?? 0);
+							$memTs = self::toInt(self::$cache[$k]['timestamp'] ?? 0);
+							$diskHasDetails = self::hasVideoDetails($v);
+							$memHasDetails = self::hasVideoDetails(self::$cache[$k]);
+							if ($diskTs > $memTs) {
+								if (!isset($v['thumbnail']) && isset(self::$cache[$k]['thumbnail'])) {
+									$v['thumbnail'] = self::$cache[$k]['thumbnail'];
+								}
+								self::$cache[$k] = $v;
+							} elseif ($diskTs === $memTs && $diskHasDetails && !$memHasDetails) {
+								self::$cache[$k] = array_merge(self::$cache[$k], $v);
+							} elseif (!isset(self::$cache[$k]['thumbnail']) && isset($v['thumbnail'])) {
+								self::$cache[$k]['thumbnail'] = $v['thumbnail'];
+							}
+						}
 					}
 				}
+				unset($onDisk);
 			}
-			unset($onDisk);
+			unset($onDiskRaw);
 		}
-		unset($onDiskRaw);
 
+		$prevCleanup = self::toInt(self::$cache['__last_cleanup'] ?? 0);
 		self::cleanCache();
-		self::pruneCache();
+		if (self::toInt(self::$cache['__last_cleanup'] ?? 0) === $prevCleanup) {
+			self::pruneCache();
+		}
 
-		$json = json_encode(self::$cache, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+		$saved = false;
+		$json = json_encode(self::$cache, JSON_UNESCAPED_SLASHES);
 		if (is_string($json)) {
-			ftruncate($fp, 0);
-			rewind($fp);
-			fwrite($fp, $json);
-			fflush($fp);
+			if (self::writeFileAtomic($file, $json)) {
+				$saved = true;
+				clearstatcache(true, $file);
+				$newStat = @stat($file);
+				if (is_array($newStat)) {
+					self::$cache_file_mtime = (int)$newStat['mtime'];
+					self::$cache_file_size = (int)$newStat['size'];
+				}
+			}
 			unset($json);
 		}
 		if ($locked) {
-			flock($fp, LOCK_UN);
+			flock($lockFp, LOCK_UN);
 		}
-		self::$cache_changed = false;
-		fclose($fp);
+		if ($saved) {
+			self::$cache_changed = false;
+			self::$deleted_cache_keys = [];
+		}
+		fclose($lockFp);
 	}
 
 	// ==========================================
@@ -384,7 +580,8 @@ class FreshRSS_FreshRSSmods {
 		$maxLogSize = self::getMaxLogSize();
 
 		clearstatcache(true, $logFile);
-		if (@file_exists($logFile) && (@filesize($logFile) ?: 0) > $maxLogSize) {
+		$logSize = @filesize($logFile);
+		if ($logSize !== false && $logSize > $maxLogSize) {
 			@rename($logFile, $logFile . '.old');
 		}
 
@@ -496,56 +693,84 @@ class FreshRSS_FreshRSSmods {
 			return self::$cache[$vid]['thumbnail'];
 		}
 
+		if (
+			self::$thumb_failures >= self::MAX_THUMB_FAILURES
+			|| self::$thumb_checks >= self::MAX_THUMB_CHECKS_PER_REQUEST
+			|| self::$thumb_time_spent >= self::MAX_THUMB_TIME_BUDGET
+		) {
+			return 'mqdefault';
+		}
+		self::$thumb_checks++;
+
 		$hq720 = "https://{$cdn}.ytimg.com/vi/{$vid}/hq720.jpg";
 		$variant = 'mqdefault';
+		$probeStart = microtime(true);
 
-		if (function_exists('curl_init')) {
-			if (!(self::$thumbCurl instanceof \CurlHandle)) {
-				$ch = curl_init();
-				if ($ch !== false) {
-					curl_setopt_array($ch, [
-						CURLOPT_NOBODY => true,
-						CURLOPT_RETURNTRANSFER => true,
-						CURLOPT_CONNECTTIMEOUT => 1,
-						CURLOPT_TIMEOUT => 2,
-						CURLOPT_FOLLOWLOCATION => true,
-						CURLOPT_MAXREDIRS => 2,
-						CURLOPT_USERAGENT => 'FreshRSS/ThumbCheck',
-						CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_2TLS,
-						CURLOPT_TCP_KEEPALIVE => 1,
-						CURLOPT_TCP_KEEPIDLE => 60,
-						CURLOPT_TCP_KEEPINTVL => 30,
-						CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4,
-					]);
-					self::$thumbCurl = $ch;
+		try {
+			if (function_exists('curl_init')) {
+				if (!(self::$thumbCurl instanceof \CurlHandle)) {
+					$ch = curl_init();
+					if ($ch !== false) {
+						curl_setopt_array($ch, [
+							CURLOPT_NOBODY => true,
+							CURLOPT_RETURNTRANSFER => true,
+							CURLOPT_CONNECTTIMEOUT => 1,
+							CURLOPT_TIMEOUT => 2,
+							CURLOPT_FOLLOWLOCATION => true,
+							CURLOPT_MAXREDIRS => 2,
+							CURLOPT_USERAGENT => 'FreshRSS/ThumbCheck',
+							CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_2TLS,
+							CURLOPT_TCP_KEEPALIVE => 1,
+							CURLOPT_TCP_KEEPIDLE => 60,
+							CURLOPT_TCP_KEEPINTVL => 30,
+							CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4,
+						]);
+						self::$thumbCurl = $ch;
+					}
 				}
-			}
-			$ch = self::$thumbCurl;
-			if ($ch instanceof \CurlHandle) {
-				curl_setopt($ch, CURLOPT_URL, $hq720);
-				curl_exec($ch);
-				$httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-				$contentLength = (int)curl_getinfo($ch, CURLINFO_CONTENT_LENGTH_DOWNLOAD);
+				$ch = self::$thumbCurl;
+				if ($ch instanceof \CurlHandle) {
+					curl_setopt($ch, CURLOPT_URL, $hq720);
+					$execResult = curl_exec($ch);
+					if ($execResult === false) {
+						self::$thumb_failures++;
+						return 'mqdefault';
+					}
+					$httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+					if ($httpCode === 0 || $httpCode === 429 || $httpCode >= 500) {
+						self::$thumb_failures++;
+						return 'mqdefault';
+					}
+					self::$thumb_failures = 0;
+					$contentLength = (int)curl_getinfo($ch, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T);
 
-				if ($httpCode === 200 && ($contentLength > 2000 || $contentLength === -1)) {
-					$variant = 'hq720';
+					if ($httpCode === 200 && ($contentLength > 2000 || $contentLength === -1)) {
+						$variant = 'hq720';
+					}
+				}
+			} else {
+				$context = stream_context_create([
+					'http' => [
+						'timeout' => 1.0,
+						'ignore_errors' => true,
+						'header' => "User-Agent: FreshRSS/ThumbCheck\r\n",
+					],
+				]);
+				$chunk = @file_get_contents($hq720, false, $context, 0, 4096);
+				if ($chunk === false) {
+					self::$thumb_failures++;
+					return 'mqdefault';
+				}
+				self::$thumb_failures = 0;
+				if (strlen($chunk) > 0) {
+					$size = function_exists('getimagesizefromstring') ? @getimagesizefromstring($chunk) : false;
+					if ($size !== false && !($size[0] === 120 && $size[1] === 90)) {
+						$variant = 'hq720';
+					}
 				}
 			}
-		} else {
-			$context = stream_context_create([
-				'http' => [
-					'timeout' => 1.0,
-					'ignore_errors' => true,
-					'header' => "User-Agent: FreshRSS/ThumbCheck\r\n",
-				],
-			]);
-			$chunk = @file_get_contents($hq720, false, $context, 0, 4096);
-			if ($chunk !== false && strlen($chunk) > 0) {
-				$size = function_exists('getimagesizefromstring') ? @getimagesizefromstring($chunk) : false;
-				if ($size !== false && !($size[0] === 120 && $size[1] === 90)) {
-					$variant = 'hq720';
-				}
-			}
+		} finally {
+			self::$thumb_time_spent += microtime(true) - $probeStart;
 		}
 
 		if (!isset(self::$cache[$vid]) || !is_array(self::$cache[$vid])) {
@@ -565,6 +790,11 @@ class FreshRSS_FreshRSSmods {
 			return $url;
 		}
 
+		if (isset(self::$proxy_url_cache[$url])) {
+			return self::$proxy_url_cache[$url];
+		}
+
+		$origUrl = $url;
 		if (str_starts_with($url, '//')) {
 			$url = 'https:' . $url;
 		} elseif (!str_starts_with($url, 'http://') && !str_starts_with($url, 'https://')) {
@@ -591,35 +821,50 @@ class FreshRSS_FreshRSSmods {
 
 		// If proxy is disabled, return target URL directly (with or without YouTube thumbnail modification)
 		if (!$isProxy) {
-			return $targetUrl;
+			$result = $targetUrl;
+		} else {
+			$proxyUrl = self::getProxyUrl();
+			$proxyKey = self::getProxyKey();
+
+			// Prevent double-proxying
+			if ($proxyUrl === '' || str_starts_with($targetUrl, $proxyUrl) || ($proxyKey !== '' && str_contains($targetUrl, 'key=' . $proxyKey))) {
+				$result = $targetUrl;
+			} else {
+				// Proxy the target URL
+				$result = "{$proxyUrl}?key={$proxyKey}&url={$targetUrl}";
+			}
 		}
 
-		$proxyUrl = self::getProxyUrl();
-		$proxyKey = self::getProxyKey();
-
-		// Prevent double-proxying
-		if ($proxyUrl === '' || str_starts_with($targetUrl, $proxyUrl) || ($proxyKey !== '' && str_contains($targetUrl, 'key=' . $proxyKey))) {
-			return $targetUrl;
+		if (count(self::$proxy_url_cache) >= self::MAX_PROXY_URL_CACHE) {
+			self::$proxy_url_cache = array_slice(
+				self::$proxy_url_cache,
+				intdiv(self::MAX_PROXY_URL_CACHE, 2),
+				null,
+				true
+			);
 		}
+		self::$proxy_url_cache[$origUrl] = $result;
 
-		// Proxy the target URL
-		return "{$proxyUrl}?key={$proxyKey}&url={$targetUrl}";
+		return $result;
 	}
 
 	public static function extractVideoId(string $link): ?string {
-		if ($link === '') {
+		if (strlen($link) < 11) {
 			return null;
 		}
-		if (!str_contains($link, 'youtu') && !str_contains($link, 'yt:') && !str_contains($link, 'ytimg')) {
+		$hasYoutu = stripos($link, 'youtu') !== false;
+		$hasYtPrefix = stripos($link, 'yt:') !== false;
+		$hasYtimg = stripos($link, 'ytimg') !== false;
+		if (!$hasYoutu && !$hasYtPrefix && !$hasYtimg) {
 			return (strlen($link) === 11 && preg_match('/^[a-zA-Z0-9_-]{11}$/', $link)) ? $link : null;
 		}
-		if (preg_match('/(?:youtu\.be\/|youtube(?:-nocookie)?\.com\/(?:embed\/|v\/|shorts\/|live\/|watch\?(?:.*(?:&|&amp;))?v=))([a-zA-Z0-9_-]{11})/i', $link, $m)) {
+		if ($hasYtPrefix && preg_match('/(?:^|:)yt:video:([a-zA-Z0-9_-]{11})/i', $link, $m)) {
 			return $m[1];
 		}
-		if (preg_match('/(?:^|:)yt:video:([a-zA-Z0-9_-]{11})/i', $link, $m)) {
+		if ($hasYtimg && preg_match('/(?:ytimg\.com|img\.youtube\.com)\/vi(?:_webp)?\/([a-zA-Z0-9_-]{11})/i', $link, $m)) {
 			return $m[1];
 		}
-		if (preg_match('/(?:ytimg\.com|img\.youtube\.com)\/vi(?:_webp)?\/([a-zA-Z0-9_-]{11})/i', $link, $m)) {
+		if ($hasYoutu && preg_match('/(?:youtu\.be\/|youtube(?:-nocookie)?\.com\/(?:embed\/|v\/|shorts\/|live\/|watch\?(?:.*(?:&|&amp;))?v=))([a-zA-Z0-9_-]{11})/i', $link, $m)) {
 			return $m[1];
 		}
 		return null;
@@ -630,16 +875,20 @@ class FreshRSS_FreshRSSmods {
 	// ==========================================
 
 	/**
-	 * @return array{duration:string,is_live:bool,premiere:bool,not_found:bool,scheduled_start:string|false,upcoming:bool}|null
+	 * @return array{duration:string,is_live:bool,premiere:bool,not_found:bool,scheduled_start:string|false,scheduled_ts:int|false,upcoming:bool}|null
 	 */
 	public static function getDetails(FreshRSS_Entry $entry): ?array {
 		if (!self::isYoutubeDurationEnabled()) {
 			return null;
 		}
 
-		$vid = self::extractVideoId($entry->link());
+		$link = $entry->link();
+		$vid = self::extractVideoId($link);
 		if ($vid === null) {
-			$vid = self::extractVideoId($entry->guid());
+			$guid = $entry->guid();
+			if ($guid !== $link) {
+				$vid = self::extractVideoId($guid);
+			}
 		}
 		if ($vid === null) {
 			return null;
@@ -652,32 +901,20 @@ class FreshRSS_FreshRSSmods {
 		$ttl_short = self::getTtlShort();
 		$ttl_error = self::getTtlError();
 
-		$has_details = isset(self::$cache[$vid])
-			&& is_array(self::$cache[$vid])
-			&& (array_key_exists('duration', self::$cache[$vid])
-				|| !empty(self::$cache[$vid]['premiere'])
-				|| !empty(self::$cache[$vid]['api_error']));
-
-		if ($has_details) {
-			$item = self::$cache[$vid];
-			$age = $now - self::toInt($item['timestamp'] ?? 0);
-
-			$cached_dur = $item['duration'] ?? null;
-			$is_not_found = ($cached_dur === false);
-			$is_premiere = !empty($item['premiere']);
-			$is_error = !empty($item['api_error']);
-			$is_zero = is_string($cached_dur) && in_array($cached_dur, self::ZERO_DURATIONS, true);
-			$is_upcoming = !empty($item['liveBroadcastContent']) && $item['liveBroadcastContent'] === 'upcoming';
-
-			$has_sched = !empty($item['scheduledStartTime']);
-
-			$ttl = $is_error ? $ttl_error : (($is_not_found || $is_premiere || $is_zero || $is_upcoming || $has_sched) ? $ttl_short : $ttl_normal);
+		$cachedItem = self::$cache[$vid] ?? null;
+		if (self::hasVideoDetails($cachedItem) && is_array($cachedItem)) {
+			$age = $now - self::toInt($cachedItem['timestamp'] ?? 0);
+			$ttl = self::getItemTtl($cachedItem, $ttl_normal, $ttl_short, $ttl_error);
 
 			if ($age < $ttl) {
-				if ($is_error) {
+				if (
+					!empty($cachedItem['api_error'])
+					&& !array_key_exists('duration', $cachedItem)
+					&& empty($cachedItem['premiere'])
+				) {
 					return null;
 				}
-				return self::formatItemDetails($item, $now);
+				return self::formatItemDetails($cachedItem, $now);
 			}
 		}
 
@@ -686,26 +923,15 @@ class FreshRSS_FreshRSSmods {
 		}
 
 		$candidates = [$vid];
-		if (class_exists('FreshRSS_Factory', false)) {
-			try {
-				$entryDAO = FreshRSS_Factory::createEntryDao();
-				foreach ($entryDAO->listWhere('a', 0, limit: 50) as $recentEntry) {
-					if ($recentEntry instanceof FreshRSS_Entry) {
-						$cand = self::extractVideoId($recentEntry->link()) ?? self::extractVideoId($recentEntry->guid());
-						if ($cand !== null) {
-							$candItem = self::$cache[$cand] ?? null;
-							$hasCandDetails = is_array($candItem) && (array_key_exists('duration', $candItem) || !empty($candItem['premiere']) || !empty($candItem['api_error']));
-							if (!$hasCandDetails) {
-								$candidates[] = $cand;
-								if (count($candidates) >= 50) {
-									break;
-								}
-							}
-						}
+		if (!self::$recent_batch_attempted) {
+			self::$recent_batch_attempted = true;
+			foreach (self::fetchRecentVideoIds(50) as $cand) {
+				if ($cand !== $vid && !self::isCacheEntryFresh(self::$cache[$cand] ?? null, $now, $ttl_normal, $ttl_short, $ttl_error)) {
+					$candidates[] = $cand;
+					if (count($candidates) >= 50) {
+						break;
 					}
 				}
-			} catch (\Throwable $e) {
-				// Non-fatal, fallback to [$vid]
 			}
 		}
 
@@ -716,7 +942,7 @@ class FreshRSS_FreshRSSmods {
 		}
 
 		$item = self::$cache[$vid];
-		if (!empty($item['api_error'])) {
+		if (!empty($item['api_error']) && !array_key_exists('duration', $item) && empty($item['premiere'])) {
 			return null;
 		}
 
@@ -728,7 +954,7 @@ class FreshRSS_FreshRSSmods {
 	 *
 	 * @param array<mixed,mixed> $item
 	 * @param int $now
-	 * @return array{duration:string,is_live:bool,premiere:bool,not_found:bool,scheduled_start:string|false,upcoming:bool}
+	 * @return array{duration:string,is_live:bool,premiere:bool,not_found:bool,scheduled_start:string|false,scheduled_ts:int|false,upcoming:bool}
 	 */
 	private static function formatItemDetails(array $item, int $now): array {
 		$cached_dur = $item['duration'] ?? null;
@@ -738,9 +964,24 @@ class FreshRSS_FreshRSSmods {
 		$raw_upcoming = !empty($item['liveBroadcastContent']) && $item['liveBroadcastContent'] === 'upcoming';
 
 		$sched = false;
-		$sched_time = (!empty($item['scheduledStartTime']) && is_string($item['scheduledStartTime']))
-			? strtotime($item['scheduledStartTime'])
-			: false;
+		$sched_time = false;
+		if (!empty($item['scheduledStartTime']) && is_string($item['scheduledStartTime'])) {
+			$rawSched = $item['scheduledStartTime'];
+			if (array_key_exists($rawSched, self::$parsed_timestamps)) {
+				$sched_time = self::$parsed_timestamps[$rawSched];
+			} else {
+				$sched_time = strtotime($rawSched);
+				if (count(self::$parsed_timestamps) >= self::MAX_TIMESTAMP_CACHE) {
+					self::$parsed_timestamps = array_slice(
+						self::$parsed_timestamps,
+						intdiv(self::MAX_TIMESTAMP_CACHE, 2),
+						null,
+						true
+					);
+				}
+				self::$parsed_timestamps[$rawSched] = $sched_time;
+			}
+		}
 
 		$is_upcoming = false;
 		if ($sched_time !== false) {
@@ -764,6 +1005,7 @@ class FreshRSS_FreshRSSmods {
 			'premiere' => $is_premiere,
 			'not_found' => $is_not_found,
 			'scheduled_start' => $sched,
+			'scheduled_ts' => ($sched !== false) ? $sched_time : false,
 			'upcoming' => $is_upcoming,
 		];
 	}
@@ -801,7 +1043,7 @@ class FreshRSS_FreshRSSmods {
 				$duration = $hours > 0
 					? sprintf('%d:%02d:%02d', $hours, $interval->i, $interval->s)
 					: sprintf('%d:%02d', $interval->i, $interval->s);
-			} catch (\Throwable $e) {
+			} catch (\Throwable) {
 				$duration = '0:00';
 			}
 
@@ -809,7 +1051,7 @@ class FreshRSS_FreshRSSmods {
 			if (in_array($duration, self::ZERO_DURATIONS, true)) {
 				$is_live = true;
 			} else {
-				unset($cacheRow['premiere'], $cacheRow['scheduledStartTime'], $cacheRow['liveBroadcastContent']);
+				unset($cacheRow['premiere'], $cacheRow['scheduledStartTime'], $cacheRow['actualStartTime'], $cacheRow['liveBroadcastContent']);
 			}
 		}
 
@@ -871,22 +1113,9 @@ class FreshRSS_FreshRSSmods {
 			if (!is_string($vid) || strlen($vid) !== 11) {
 				continue;
 			}
-			if (isset(self::$cache[$vid]) && is_array(self::$cache[$vid])) {
-				$item = self::$cache[$vid];
-				$hasDetails = array_key_exists('duration', $item) || !empty($item['premiere']) || !empty($item['api_error']);
-				if ($hasDetails) {
-					$age = $now - (int)($item['timestamp'] ?? 0);
-					$is_error = !empty($item['api_error']);
-					$is_short = (isset($item['duration']) && $item['duration'] === false)
-						|| !empty($item['premiere'])
-						|| (!empty($item['liveBroadcastContent']) && $item['liveBroadcastContent'] === 'upcoming')
-						|| !empty($item['scheduledStartTime'])
-						|| (isset($item['duration']) && in_array($item['duration'], self::ZERO_DURATIONS, true));
-					$ttl = $is_error ? $ttl_error : ($is_short ? $ttl_short : $ttl_normal);
-					if ($age < $ttl) {
-						continue;
-					}
-				}
+			$item = self::$cache[$vid] ?? null;
+			if (self::isCacheEntryFresh($item, $now, $ttl_normal, $ttl_short, $ttl_error)) {
+				continue;
 			}
 			$toFetch[] = $vid;
 		}
@@ -966,56 +1195,26 @@ class FreshRSS_FreshRSSmods {
 					}
 					self::$cache[$vid]['duration'] = false;
 					self::$cache[$vid]['timestamp'] = $now;
+					unset(self::$cache[$vid]['api_error']);
 				}
 			}
 
 			self::$cache_changed = true;
 		}
 
-		if (is_array(self::$cache) && count(self::$cache) > self::getCacheMaxItems()) {
-			self::pruneCache();
-		}
-	}
-
-	/**
-	 * Warm the YouTube cache by querying recent entries from the database.
-	 *
-	 * @param int $limit Maximum entries to scan
-	 * @return int Number of video IDs queued for fetching
-	 */
-	public static function warmCache(int $limit = 100): int {
-		if (!class_exists('FreshRSS_Factory', false)) {
-			return 0;
-		}
-
-		$vids = [];
-		try {
-			$entryDAO = FreshRSS_Factory::createEntryDao();
-			foreach ($entryDAO->listWhere('a', 0, limit: $limit) as $entry) {
-				if ($entry instanceof FreshRSS_Entry) {
-					$vid = self::extractVideoId($entry->link()) ?? self::extractVideoId($entry->guid());
-					if ($vid !== null) {
-						$vids[] = $vid;
-					}
-				}
-			}
-		} catch (\Throwable $e) {
-			return 0;
-		}
-
-		$vids = array_values(array_unique($vids));
-		self::fetchBatch($vids);
-		return count($vids);
+		self::pruneCache();
 	}
 
 	/**
 	 * Render YouTube duration or status badge if the entry is a YouTube video.
 	 *
 	 * @param FreshRSS_Entry $entry
+	 * @param array{duration:string,is_live:bool,premiere:bool,not_found:bool,scheduled_start:string|false,scheduled_ts:int|false,upcoming:bool}|null|false $details
+	 *        Optional pre-fetched result from getDetails(). Pass false (default) to fetch automatically.
 	 * @return bool True if a YouTube badge was rendered, false if not a YouTube entry.
 	 */
-	public static function renderDuration(FreshRSS_Entry $entry): bool {
-		$yt = self::getDetails($entry);
+	public static function renderDuration(FreshRSS_Entry $entry, array|null|false $details = false): bool {
+		$yt = ($details === false) ? self::getDetails($entry) : $details;
 		if ($yt === null) {
 			return false;
 		}
@@ -1025,7 +1224,7 @@ class FreshRSS_FreshRSSmods {
 			return true;
 		}
 		if ($yt['scheduled_start']) {
-			$ts = strtotime($yt['scheduled_start']);
+			$ts = $yt['scheduled_ts'];
 			$formatted = ($ts !== false) ? date('Y-m-d H:i', $ts) : 'Unknown';
 			$prefix = $yt['premiere'] ? 'Premiere' : 'Live';
 			echo '<div class="duration summary">' . $prefix . ' scheduled: ' . $formatted . '</div>';
@@ -1127,46 +1326,22 @@ class FreshRSS_FreshRSSmods {
 	}
 
 	/**
-	 * Calculate total watch time in seconds for a list of video IDs using cache and optional batch fetch.
+	 * Calculate total watch time in seconds for a list of video IDs using cached durations.
 	 *
 	 * @param list<string> $vids
-	 * @param bool $allowFetch Whether to fetch uncached videos from YouTube API
 	 * @return int Total seconds
 	 */
-	public static function calculateWatchTimeFromVids(array $vids, bool $allowFetch = true): int {
+	public static function calculateWatchTimeFromVids(array $vids): int {
 		self::initCache();
 		$uniqueVids = array_values(array_unique($vids));
-		$uncached = [];
 		$totalSeconds = 0;
 
 		foreach ($uniqueVids as $vid) {
 			$item = self::$cache[$vid] ?? null;
-			$hasDetails = is_array($item) && (
-				array_key_exists('duration', $item)
-				|| !empty($item['premiere'])
-				|| !empty($item['api_error'])
-			);
-
-			if ($hasDetails) {
+			if (self::hasVideoDetails($item) && is_array($item)) {
 				$dur = $item['duration'] ?? null;
 				if (is_string($dur)) {
 					$totalSeconds += self::durationToSeconds($dur);
-				}
-			} else {
-				$uncached[] = $vid;
-			}
-		}
-
-		if ($allowFetch && !empty($uncached) && !self::$circuit_broken && self::getApiKey() !== 'key' && self::getApiKey() !== '') {
-			$batch = array_slice($uncached, 0, 50);
-			self::fetchBatch($batch);
-			foreach ($batch as $vid) {
-				$item = self::$cache[$vid] ?? null;
-				if (is_array($item)) {
-					$dur = $item['duration'] ?? null;
-					if (is_string($dur)) {
-						$totalSeconds += self::durationToSeconds($dur);
-					}
 				}
 			}
 		}
@@ -1198,50 +1373,60 @@ class FreshRSS_FreshRSSmods {
 			return '';
 		}
 
-		self::initCache();
-
 		$totalUnread = class_exists('FreshRSS_Context', false) ? FreshRSS_Context::$total_unread : 1000;
-		$maxLimit = self::getWatchTimeLimit();
-		$limit = min($maxLimit, max(1, $totalUnread));
-
-		$vids = [];
-		try {
-			$entryDAO = FreshRSS_Factory::createEntryDao();
-			$stateNotRead = class_exists('FreshRSS_Entry', false) ? FreshRSS_Entry::STATE_NOT_READ : 2;
-			foreach ($entryDAO->listWhere('a', 0, state: $stateNotRead, limit: $limit) as $entry) {
-				if ($entry instanceof FreshRSS_Entry) {
-					$vid = self::extractVideoId($entry->link()) ?? self::extractVideoId($entry->guid());
-					if ($vid !== null) {
-						$vids[$vid] = true;
-					}
+		$now = time();
+		$watchFile = self::getWatchTimeFile();
+		$cachedWatch = null;
+		if (is_file($watchFile)) {
+			$rawWatch = @file_get_contents($watchFile);
+			if (is_string($rawWatch) && $rawWatch !== '') {
+				$decodedWatch = json_decode($rawWatch, true);
+				if (is_array($decodedWatch)) {
+					$cachedWatch = $decodedWatch;
 				}
 			}
-		} catch (\Throwable $e) {
-			self::$watchTime = '';
-			return '';
 		}
 
-		if (empty($vids)) {
-			self::$watchTime = '';
-			return '';
+		if (
+			is_array($cachedWatch)
+			&& ($now - self::toInt($cachedWatch['timestamp'] ?? 0)) < 300
+			&& array_key_exists('unread', $cachedWatch)
+			&& self::toInt($cachedWatch['unread']) === $totalUnread
+		) {
+			$totalSeconds = self::toInt($cachedWatch['seconds'] ?? 0);
+		} else {
+			$maxLimit = self::getWatchTimeLimit();
+			$limit = min($maxLimit, max(1, $totalUnread));
+
+			$vids = self::fetchRecentVideoIds($limit, true);
+			if (empty($vids)) {
+				$totalSeconds = 0;
+			} else {
+				$totalSeconds = self::calculateWatchTimeFromVids($vids);
+			}
+
+			$encodedWatch = json_encode([
+				'seconds' => $totalSeconds,
+				'unread' => $totalUnread,
+				'timestamp' => $now,
+			], JSON_UNESCAPED_SLASHES);
+			if (is_string($encodedWatch)) {
+				self::writeFileAtomic($watchFile, $encodedWatch);
+			}
 		}
 
-		$totalSeconds = self::calculateWatchTimeFromVids(array_keys($vids));
 		$formatted = self::formatSecondsToWatchTime($totalSeconds);
-		if ($formatted === '') {
-			self::$watchTime = '';
-			return '';
-		}
-
-		self::$watchTime = '<span class="yt-watchtime"> (<span class="yt-watchtime-text">' .
-			htmlspecialchars($formatted, ENT_NOQUOTES, 'UTF-8') .
-			'</span>)</span>';
+		self::$watchTime = ($formatted === '')
+			? ''
+			: '<span class="yt-watchtime"> (<span class="yt-watchtime-text">' .
+				htmlspecialchars($formatted, ENT_NOQUOTES, 'UTF-8') .
+				'</span>)</span>';
 
 		return self::$watchTime;
 	}
 
 	/**
-	 * Retrieve all user labels attached to a given entry (loaded in one batch query per request).
+	 * Retrieve all user labels attached to a given entry (loaded per entry and bounded in memory).
 	 *
 	 * @param FreshRSS_Entry $entry
 	 * @return list<string>
@@ -1251,37 +1436,64 @@ class FreshRSS_FreshRSSmods {
 			return [];
 		}
 
+		$entryId = $entry->id();
+		if ($entryId === '') {
+			return [];
+		}
+
+		$key = 'e_' . $entryId;
+		if (self::$entryLabels !== null && array_key_exists($key, self::$entryLabels)) {
+			return self::$entryLabels[$key];
+		}
+
 		if (self::$entryLabels === null) {
 			self::$entryLabels = [];
+			self::$hasLabels = null;
+		}
+
+		if (self::$hasLabels === null) {
+			self::$hasLabels = false;
 			if (class_exists('FreshRSS_Context', false) && class_exists('FreshRSS_Factory', false)) {
 				try {
-					$labels = FreshRSS_Context::labels();
-					if (!empty($labels)) {
-						$tagDao = FreshRSS_Factory::createTagDao();
-						self::$entryLabels = $tagDao->getEntryIdsTagNames([]);
-					}
+					self::$hasLabels = !empty(FreshRSS_Context::labels());
 				} catch (\Throwable) {
-					self::$entryLabels = [];
+					self::$hasLabels = false;
 				}
 			}
 		}
 
-		$key = 'e_' . $entry->id();
-		$names = self::$entryLabels[$key] ?? [];
-		return is_array($names) ? array_values(array_filter($names, 'is_string')) : [];
+		if (!self::$hasLabels) {
+			return [];
+		}
+
+		$names = [];
+		try {
+			$tagDao = FreshRSS_Factory::createTagDao();
+			foreach ($tagDao->getTagsForEntry($entryId) as $tag) {
+				if (!empty($tag['checked']) && isset($tag['name'])) {
+					$names[] = self::toStr($tag['name']);
+				}
+			}
+		} catch (\Throwable) {
+			$names = [];
+		}
+
+		if (count(self::$entryLabels) >= self::MAX_ENTRY_LABELS_CACHE) {
+			self::$entryLabels = array_slice(self::$entryLabels, intdiv(self::MAX_ENTRY_LABELS_CACHE, 2), null, true);
+		}
+		self::$entryLabels[$key] = $names;
+
+		return $names;
 	}
 
 	/**
 	 * Render inline label badges for an article's attached labels.
-	 * Accepts either a FreshRSS_Entry instance or a pre-fetched array of labels.
 	 *
-	 * @param FreshRSS_Entry|array<string> $entryOrLabels
+	 * @param FreshRSS_Entry $entry
 	 * @return string HTML spans or empty string
 	 */
-	public static function renderEntryLabels(FreshRSS_Entry|array $entryOrLabels): string {
-		$labels = ($entryOrLabels instanceof FreshRSS_Entry)
-			? self::getEntryLabels($entryOrLabels)
-			: $entryOrLabels;
+	public static function renderEntryLabels(FreshRSS_Entry $entry): string {
+		$labels = self::getEntryLabels($entry);
 
 		if (empty($labels)) {
 			return '';
@@ -1302,13 +1514,49 @@ class FreshRSS_FreshRSSmods {
 	public static function isYoutubeShort(FreshRSS_Entry $entry): bool {
 		$link = $entry->link();
 		$guid = $entry->guid();
-		if (self::extractVideoId($link) === null && self::extractVideoId($guid) === null) {
+		if (self::extractVideoId($link) === null && ($guid === $link || self::extractVideoId($guid) === null)) {
 			return false;
 		}
-		if (stripos($link, '/shorts/') !== false || stripos($guid, '/shorts/') !== false) {
+		if (stripos($link, '/shorts/') !== false || ($guid !== $link && stripos($guid, '/shorts/') !== false)) {
 			return true;
 		}
 		return preg_match('/(?:^|\s)#shorts\b/i', $entry->title()) === 1;
+	}
+
+	/**
+	 * Normalize a configured channels list into typed match entries.
+	 *
+	 * @param array<int|string, mixed> $channels
+	 * @return list<array{type:string,value:int|string}>
+	 */
+	private static function normalizeChannels(array $channels): array {
+		$idRules = [];
+		$exactRules = [];
+		$substrRules = [];
+		foreach ($channels as $channel) {
+			if (is_int($channel)) {
+				if ($channel > 0) {
+					$idRules[] = ['type' => 'id', 'value' => $channel];
+				}
+				continue;
+			}
+			if (!is_string($channel)) {
+				continue;
+			}
+			$needle = mb_strtolower(trim($channel), 'UTF-8');
+			if ($needle === '') {
+				continue;
+			}
+			if (ctype_digit($needle)) {
+				$idRules[] = ['type' => 'id', 'value' => (int)$needle];
+				continue;
+			}
+			$exactRules[] = ['type' => 'exact', 'value' => $needle];
+			if ((str_starts_with($needle, 'uc') && strlen($needle) >= 20) || str_starts_with($needle, '@')) {
+				$substrRules[] = ['type' => 'substr', 'value' => $needle];
+			}
+		}
+		return array_merge($idRules, $exactRules, $substrRules);
 	}
 
 	/**
@@ -1327,37 +1575,56 @@ class FreshRSS_FreshRSSmods {
 			return false;
 		}
 
-		$feedId = $feed->id();
-		$feedName = mb_strtolower(trim($feed->name(true)), 'UTF-8');
-		$feedNameEscaped = mb_strtolower(trim($feed->name(false)), 'UTF-8');
-		$feedUrl = mb_strtolower($feed->url(), 'UTF-8');
-		$feedWebsite = mb_strtolower($feed->website(), 'UTF-8');
+		$configured = self::getMarkShortsReadChannels();
+		if ($channels === $configured) {
+			if (self::$normalized_channels === null) {
+				self::$normalized_channels = self::normalizeChannels($configured);
+			}
+			$rules = self::$normalized_channels;
+		} else {
+			$rules = self::normalizeChannels($channels);
+		}
 
-		foreach ($channels as $channel) {
-			if (is_int($channel)) {
-				if ($channel > 0 && $channel === $feedId) {
+		$feedId = $feed->id();
+		$feedName = null;
+		$feedNameEscaped = null;
+		$feedUrl = null;
+		$feedWebsite = null;
+
+		foreach ($rules as $rule) {
+			$val = $rule['value'];
+			if ($rule['type'] === 'id') {
+				if ($val === $feedId) {
 					return true;
 				}
 				continue;
 			}
-			if (!is_string($channel)) {
+			if ($rule['type'] === 'exact') {
+				$feedName ??= mb_strtolower(trim($feed->name(true)), 'UTF-8');
+				if ($val === $feedName) {
+					return true;
+				}
+				$feedNameEscaped ??= mb_strtolower(trim($feed->name(false)), 'UTF-8');
+				if ($val === $feedNameEscaped) {
+					return true;
+				}
+				$feedUrl ??= mb_strtolower($feed->url(), 'UTF-8');
+				if ($val === $feedUrl) {
+					return true;
+				}
+				$feedWebsite ??= mb_strtolower($feed->website(), 'UTF-8');
+				if ($val === $feedWebsite) {
+					return true;
+				}
 				continue;
 			}
-			$needle = mb_strtolower(trim($channel), 'UTF-8');
-			if ($needle === '') {
-				continue;
-			}
-			if (ctype_digit($needle) && (int)$needle === $feedId) {
-				return true;
-			}
-			if ($needle === $feedName || $needle === $feedNameEscaped) {
-				return true;
-			}
-			if ($needle === $feedUrl || $needle === $feedWebsite) {
-				return true;
-			}
-			if ((str_starts_with($needle, 'uc') && strlen($needle) >= 20) || str_starts_with($needle, '@')) {
-				if (($feedUrl !== '' && str_contains($feedUrl, $needle)) || ($feedWebsite !== '' && str_contains($feedWebsite, $needle))) {
+			if (is_string($val)) {
+				$feedUrl ??= mb_strtolower($feed->url(), 'UTF-8');
+				if ($feedUrl !== '' && str_contains($feedUrl, $val)) {
+					return true;
+				}
+				$feedWebsite ??= mb_strtolower($feed->website(), 'UTF-8');
+				if ($feedWebsite !== '' && str_contains($feedWebsite, $val)) {
 					return true;
 				}
 			}
