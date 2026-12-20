@@ -59,7 +59,11 @@
 	endif; */?>
 
 	<?php
+	$ytDetails = false;
 	if ($topline_thumbnail !== 'none'):
+		if ($topline_summary) {
+			$ytDetails = FreshRSS_FreshRSSmods::getDetails($this->entry);
+		}
 	?><li class="item thumbnail <?= $topline_thumbnail ?> <?= $topline_summary ? '' : 'small' ?>"><?php
 		$thumbnail = $this->entry->thumbnail();
 		if ($thumbnail != null):
@@ -83,7 +87,7 @@
 	endif; ?>
 	<?php
 	if ($topline_summary):
-		if (!FreshRSS_FreshRSSmods::renderDuration($this->entry)):
+		if (!FreshRSS_FreshRSSmods::renderDuration($this->entry, $ytDetails)):
 			?><div class="summary"><?= trim(mb_substr(strip_tags($this->entry->content(false)), 0, 500, 'UTF-8')) ?></div><?php
 		endif;
 	endif; ?>
