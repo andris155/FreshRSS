@@ -45,6 +45,8 @@ class FreshRSS_FreshRSSmods {
 	private const int MAX_ENTRY_LABELS_CACHE = 500;
 	private const int MAX_PROXY_URL_CACHE = 500;
 	private const int MAX_TIMESTAMP_CACHE = 500;
+	private const int WATCH_TIME_CACHE_TTL = 300;
+	private const int WATCH_TIME_UNREAD_THRESHOLD = 20;
 
 	// Mod configuration loaded exclusively from config-mods.php
 	/** @var array<string, mixed>|null */
@@ -517,10 +519,16 @@ class FreshRSS_FreshRSSmods {
 							$diskHasDetails = self::hasVideoDetails($v);
 							$memHasDetails = self::hasVideoDetails(self::$cache[$k]);
 							if ($diskTs > $memTs) {
-								if (!isset($v['thumbnail']) && isset(self::$cache[$k]['thumbnail'])) {
-									$v['thumbnail'] = self::$cache[$k]['thumbnail'];
+								if (!$diskHasDetails && $memHasDetails) {
+									if (isset($v['thumbnail'])) {
+										self::$cache[$k]['thumbnail'] = $v['thumbnail'];
+									}
+								} else {
+									if (!isset($v['thumbnail']) && isset(self::$cache[$k]['thumbnail'])) {
+										$v['thumbnail'] = self::$cache[$k]['thumbnail'];
+									}
+									self::$cache[$k] = $v;
 								}
-								self::$cache[$k] = $v;
 							} elseif ($diskTs === $memTs && $diskHasDetails && !$memHasDetails) {
 								self::$cache[$k] = array_merge(self::$cache[$k], $v);
 							} elseif (!isset(self::$cache[$k]['thumbnail']) && isset($v['thumbnail'])) {
@@ -1389,9 +1397,9 @@ class FreshRSS_FreshRSSmods {
 
 		if (
 			is_array($cachedWatch)
-			&& ($now - self::toInt($cachedWatch['timestamp'] ?? 0)) < 300
+			&& ($now - self::toInt($cachedWatch['timestamp'] ?? 0)) < self::WATCH_TIME_CACHE_TTL
 			&& array_key_exists('unread', $cachedWatch)
-			&& self::toInt($cachedWatch['unread']) === $totalUnread
+			&& abs(self::toInt($cachedWatch['unread']) - $totalUnread) < self::WATCH_TIME_UNREAD_THRESHOLD
 		) {
 			$totalSeconds = self::toInt($cachedWatch['seconds'] ?? 0);
 		} else {
