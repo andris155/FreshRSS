@@ -8,7 +8,7 @@ declare(strict_types=1);
  * Keeps mod logic isolated from FreshRSS core files so upstream updates only require re-applying
  * the minimal hook calls in:
  * - app/Models/Entry.php (Entry_mod.php)
- * - app/views/helpers/aside_feed.phtml (aside_feed_mod.phtml)
+ * - app/layout/aside_feed.phtml (aside_feed_mod.phtml)
  * - app/views/helpers/index/normal/entry_header.phtml (entry_header_mod.phtml)
  */
 class FreshRSS_FreshRSSmods {
@@ -28,6 +28,7 @@ class FreshRSS_FreshRSSmods {
 	public static ?string $watchTime = null;
 	/** @var array<string, list<string>>|null */
 	public static ?array $entryLabels = null;
+	private static bool $entryLabelsPreloaded = false;
 	private static ?bool $hasLabels = null;
 
 	// Reusable cURL handles for keep-alive connection pooling
@@ -45,7 +46,6 @@ class FreshRSS_FreshRSSmods {
 	private const int MAX_THUMB_FAILURES = 2;
 	private const int MAX_THUMB_CHECKS_PER_REQUEST = 15;
 	private const float MAX_THUMB_TIME_BUDGET = 3.0;
-	private const int MAX_ENTRY_LABELS_CACHE = 500;
 	private const int MAX_PROXY_URL_CACHE = 500;
 	private const int MAX_TIMESTAMP_CACHE = 500;
 	private const int WATCH_TIME_CACHE_TTL = 300;
@@ -1437,7 +1437,9 @@ class FreshRSS_FreshRSSmods {
 	}
 
 	/**
-	 * Retrieve all user labels attached to a given entry (loaded per entry and bounded in memory).
+	 * Retrieve all user labels attached to a given entry.
+	 * Batch-loads all entry-to-label mappings in a single query on first use
+	 * to avoid N+1 SQL queries when rendering a page of entries.
 	 *
 	 * @param FreshRSS_Entry $entry
 	 * @return list<string>
@@ -1452,13 +1454,9 @@ class FreshRSS_FreshRSSmods {
 			return [];
 		}
 
-		$key = 'e_' . $entryId;
-		if (self::$entryLabels !== null && array_key_exists($key, self::$entryLabels)) {
-			return self::$entryLabels[$key];
-		}
-
 		if (self::$entryLabels === null) {
 			self::$entryLabels = [];
+			self::$entryLabelsPreloaded = false;
 			self::$hasLabels = null;
 		}
 
@@ -1477,24 +1475,33 @@ class FreshRSS_FreshRSSmods {
 			return [];
 		}
 
-		$names = [];
+		$key = 'e_' . $entryId;
+		if (self::$entryLabelsPreloaded) {
+			return self::$entryLabels[$key] ?? [];
+		}
+
 		try {
 			$tagDao = FreshRSS_Factory::createTagDao();
-			foreach ($tagDao->getTagsForEntry($entryId) as $tag) {
-				if (!empty($tag['checked']) && isset($tag['name'])) {
-					$names[] = self::toStr($tag['name']);
+			$batchMap = $tagDao->getEntryIdsTagNames([]);
+			$normalized = [];
+			foreach ($batchMap as $batchKey => $tagNames) {
+				$names = [];
+				foreach ($tagNames as $tagName) {
+					$names[] = self::toStr($tagName);
 				}
+				if (count($names) > 1) {
+					sort($names, SORT_STRING);
+				}
+				$normalized[(string)$batchKey] = $names;
 			}
+			self::$entryLabels = $normalized;
+			self::$entryLabelsPreloaded = true;
+			return self::$entryLabels[$key] ?? [];
 		} catch (\Throwable) {
-			$names = [];
+			self::$entryLabels = [];
+			self::$entryLabelsPreloaded = true;
+			return [];
 		}
-
-		if (count(self::$entryLabels) >= self::MAX_ENTRY_LABELS_CACHE) {
-			self::$entryLabels = array_slice(self::$entryLabels, intdiv(self::MAX_ENTRY_LABELS_CACHE, 2), null, true);
-		}
-		self::$entryLabels[$key] = $names;
-
-		return $names;
 	}
 
 	/**
