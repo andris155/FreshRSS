@@ -2,11 +2,14 @@
 declare(strict_types=1);
 
 /**
- * FreshRSS Mods Helper (YouTube, Image Proxy, and Label Display)
+ * FreshRSS Mods Helper (YouTube Duration/Watch Time, Shorts Auto-Read, Image Proxy, and Label Display)
  *
  * Placed in app/Models/FreshRSSmods.php and autoloaded automatically as FreshRSS_FreshRSSmods.
- * Keeping this in a separate file ensures that FreshRSS core files (like Entry.php)
- * remain 100% untouched for effortless upstream updates.
+ * Keeps mod logic isolated from FreshRSS core files so upstream updates only require re-applying
+ * the minimal hook calls in:
+ * - app/Models/Entry.php (Entry_mod.php)
+ * - app/views/helpers/aside_feed.phtml (aside_feed_mod.phtml)
+ * - app/views/helpers/index/normal/entry_header.phtml (entry_header_mod.phtml)
  */
 class FreshRSS_FreshRSSmods {
 	// In-memory cache & runtime state
