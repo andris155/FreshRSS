@@ -49,7 +49,6 @@ class FreshRSS_FreshRSSmods {
 	private const int MAX_PROXY_URL_CACHE = 500;
 	private const int MAX_TIMESTAMP_CACHE = 500;
 	private const int WATCH_TIME_CACHE_TTL = 300;
-	private const int WATCH_TIME_UNREAD_THRESHOLD = 20;
 
 	// Mod configuration loaded exclusively from config-mods.php
 	/** @var array<string, mixed>|null */
@@ -1386,6 +1385,8 @@ class FreshRSS_FreshRSSmods {
 
 		$totalUnread = class_exists('FreshRSS_Context', false) ? FreshRSS_Context::$total_unread : 1000;
 		$now = time();
+		$cacheFile = self::getCacheFile();
+		$cacheMtime = is_file($cacheFile) ? (int)(@filemtime($cacheFile) ?: 0) : 0;
 		$watchFile = self::getWatchTimeFile();
 		$cachedWatch = null;
 		if (is_file($watchFile)) {
@@ -1402,7 +1403,9 @@ class FreshRSS_FreshRSSmods {
 			is_array($cachedWatch)
 			&& ($now - self::toInt($cachedWatch['timestamp'] ?? 0)) < self::WATCH_TIME_CACHE_TTL
 			&& array_key_exists('unread', $cachedWatch)
-			&& abs(self::toInt($cachedWatch['unread']) - $totalUnread) < self::WATCH_TIME_UNREAD_THRESHOLD
+			&& self::toInt($cachedWatch['unread']) === $totalUnread
+			&& array_key_exists('cache_mtime', $cachedWatch)
+			&& self::toInt($cachedWatch['cache_mtime']) === $cacheMtime
 		) {
 			$totalSeconds = self::toInt($cachedWatch['seconds'] ?? 0);
 		} else {
@@ -1419,6 +1422,7 @@ class FreshRSS_FreshRSSmods {
 			$encodedWatch = json_encode([
 				'seconds' => $totalSeconds,
 				'unread' => $totalUnread,
+				'cache_mtime' => $cacheMtime,
 				'timestamp' => $now,
 			], JSON_UNESCAPED_SLASHES);
 			if (is_string($encodedWatch)) {
@@ -1519,7 +1523,8 @@ class FreshRSS_FreshRSSmods {
 		$icon = function_exists('_i') ? _i('label') : '';
 		$html = ' <span class="custom-entry-labels">';
 		foreach ($labels as $label) {
-			$escaped = htmlspecialchars((string)$label, ENT_QUOTES, 'UTF-8');
+			$decoded = htmlspecialchars_decode((string)$label, ENT_QUOTES);
+			$escaped = htmlspecialchars($decoded, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 			$html .= '<span class="custom-entry-label" data-label="' . $escaped . '">' . $icon . ' ' . $escaped . '</span>';
 		}
 		$html .= '</span>';
@@ -1542,6 +1547,26 @@ class FreshRSS_FreshRSSmods {
 	}
 
 	/**
+	 * Normalize a URL for comparison (strips scheme, leading www., and trailing slashes).
+	 */
+	private static function normalizeUrlForMatch(string $url): string {
+		$normalized = mb_strtolower(trim(htmlspecialchars_decode($url, ENT_QUOTES)), 'UTF-8');
+		$normalized = preg_replace('#^https?://(?:www\.)?#', '', $normalized) ?? $normalized;
+		return rtrim($normalized, '/');
+	}
+
+	/**
+	 * Check whether a handle (@...) or channel ID (UC...) appears in a URL with proper boundaries.
+	 */
+	private static function urlContainsIdentifier(string $haystack, string $identifier): bool {
+		if ($haystack === '') {
+			return false;
+		}
+		$pattern = '/(?:^|[\/?&=#])' . preg_quote($identifier, '/') . '(?:$|[\/?&#])/i';
+		return preg_match($pattern, $haystack) === 1;
+	}
+
+	/**
 	 * Normalize a configured channels list into typed match entries.
 	 *
 	 * @param array<int|string, mixed> $channels
@@ -1550,6 +1575,7 @@ class FreshRSS_FreshRSSmods {
 	private static function normalizeChannels(array $channels): array {
 		$idRules = [];
 		$exactRules = [];
+		$urlRules = [];
 		$substrRules = [];
 		foreach ($channels as $channel) {
 			if (is_int($channel)) {
@@ -1569,12 +1595,16 @@ class FreshRSS_FreshRSSmods {
 				$idRules[] = ['type' => 'id', 'value' => (int)$needle];
 				continue;
 			}
+			if (str_starts_with($needle, 'http://') || str_starts_with($needle, 'https://')) {
+				$urlRules[] = ['type' => 'url', 'value' => self::normalizeUrlForMatch($needle)];
+				continue;
+			}
 			$exactRules[] = ['type' => 'exact', 'value' => $needle];
 			if ((str_starts_with($needle, 'uc') && strlen($needle) >= 20) || str_starts_with($needle, '@')) {
 				$substrRules[] = ['type' => 'substr', 'value' => $needle];
 			}
 		}
-		return array_merge($idRules, $exactRules, $substrRules);
+		return array_merge($idRules, $exactRules, $urlRules, $substrRules);
 	}
 
 	/**
@@ -1608,6 +1638,8 @@ class FreshRSS_FreshRSSmods {
 		$feedNameEscaped = null;
 		$feedUrl = null;
 		$feedWebsite = null;
+		$feedUrlNorm = null;
+		$feedWebsiteNorm = null;
 
 		foreach ($rules as $rule) {
 			$val = $rule['value'];
@@ -1636,13 +1668,24 @@ class FreshRSS_FreshRSSmods {
 				}
 				continue;
 			}
+			if ($rule['type'] === 'url' && is_string($val)) {
+				$feedUrlNorm ??= self::normalizeUrlForMatch($feed->url());
+				if ($feedUrlNorm !== '' && $val === $feedUrlNorm) {
+					return true;
+				}
+				$feedWebsiteNorm ??= self::normalizeUrlForMatch($feed->website());
+				if ($feedWebsiteNorm !== '' && $val === $feedWebsiteNorm) {
+					return true;
+				}
+				continue;
+			}
 			if (is_string($val)) {
 				$feedUrl ??= mb_strtolower($feed->url(), 'UTF-8');
-				if ($feedUrl !== '' && str_contains($feedUrl, $val)) {
+				if (self::urlContainsIdentifier($feedUrl, $val)) {
 					return true;
 				}
 				$feedWebsite ??= mb_strtolower($feed->website(), 'UTF-8');
-				if ($feedWebsite !== '' && str_contains($feedWebsite, $val)) {
+				if (self::urlContainsIdentifier($feedWebsite, $val)) {
 					return true;
 				}
 			}
