@@ -2,25 +2,16 @@
 declare(strict_types=1);
 
 /**
- * FreshRSS YouTube & Image Proxy Mod Configuration
+ * FreshRSS YouTube Mod Configuration
  *
  * Location: ./data/config-mods.php (or FreshRSS root ./config-mods.php)
  * This file is persisted across FreshRSS updates and will not be overwritten.
- * Edit your API keys, proxy settings, and options below.
+ * Edit your API key and options below.
  */
 return [
 
 	// YouTube Data API v3 key (used to fetch video duration, live stream, and premiere info)
 	'api_key' => 'key',
-
-	// Enable or disable image proxy cache globally. If false, images are loaded directly without the nginx proxy cache.
-	'proxy_enabled' => true,
-
-	// Image Proxy authentication key (passed in URL query string: ?key=...)
-	'proxy_key' => 'key',
-
-	// Base URL of the image proxy service
-	'proxy_url' => 'https://freshrss.lan/proxy',
 
 	// Enable or disable YouTube thumbnail link modification (upgrading to hq720 or falling back to mqdefault) and caching image variants in youtube.json.
 	// If false, original YouTube thumbnail links are kept and no image types are cached in youtube.json.
