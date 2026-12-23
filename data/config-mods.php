@@ -45,7 +45,7 @@ return [
 	'mark_all_shorts_read' => false,
 
 	// List of YouTube channels whose Shorts are automatically marked as read upon reception.
-	// Supports channel names (case-insensitive), YouTube channel IDs (UC...), @handles, URLs, or FreshRSS feed IDs.
+	// Supports channel names (case-insensitive), YouTube channel IDs (UC...), or FreshRSS feed IDs.
 	'mark_shorts_read_channels' => [],
 
 	// Enable or disable API request logging in data/cache/youtube_api.log
