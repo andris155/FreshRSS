@@ -1547,26 +1547,6 @@ class FreshRSS_FreshRSSmods {
 	}
 
 	/**
-	 * Normalize a URL for comparison (strips scheme, leading www., and trailing slashes).
-	 */
-	private static function normalizeUrlForMatch(string $url): string {
-		$normalized = mb_strtolower(trim(htmlspecialchars_decode($url, ENT_QUOTES)), 'UTF-8');
-		$normalized = preg_replace('#^https?://(?:www\.)?#', '', $normalized) ?? $normalized;
-		return rtrim($normalized, '/');
-	}
-
-	/**
-	 * Check whether a handle (@...) or channel ID (UC...) appears in a URL with proper boundaries.
-	 */
-	private static function urlContainsIdentifier(string $haystack, string $identifier): bool {
-		if ($haystack === '') {
-			return false;
-		}
-		$pattern = '/(?:^|[\/?&=#])' . preg_quote($identifier, '/') . '(?:$|[\/?&#])/i';
-		return preg_match($pattern, $haystack) === 1;
-	}
-
-	/**
 	 * Normalize a configured channels list into typed match entries.
 	 *
 	 * @param array<int|string, mixed> $channels
@@ -1575,8 +1555,7 @@ class FreshRSS_FreshRSSmods {
 	private static function normalizeChannels(array $channels): array {
 		$idRules = [];
 		$exactRules = [];
-		$urlRules = [];
-		$substrRules = [];
+		$channelIdRules = [];
 		foreach ($channels as $channel) {
 			if (is_int($channel)) {
 				if ($channel > 0) {
@@ -1595,16 +1574,12 @@ class FreshRSS_FreshRSSmods {
 				$idRules[] = ['type' => 'id', 'value' => (int)$needle];
 				continue;
 			}
-			if (str_starts_with($needle, 'http://') || str_starts_with($needle, 'https://')) {
-				$urlRules[] = ['type' => 'url', 'value' => self::normalizeUrlForMatch($needle)];
-				continue;
-			}
 			$exactRules[] = ['type' => 'exact', 'value' => $needle];
-			if ((str_starts_with($needle, 'uc') && strlen($needle) >= 20) || str_starts_with($needle, '@')) {
-				$substrRules[] = ['type' => 'substr', 'value' => $needle];
+			if (str_starts_with($needle, 'uc') && strlen($needle) >= 20) {
+				$channelIdRules[] = ['type' => 'channel_id', 'value' => $needle];
 			}
 		}
-		return array_merge($idRules, $exactRules, $urlRules, $substrRules);
+		return array_merge($idRules, $exactRules, $channelIdRules);
 	}
 
 	/**
@@ -1638,8 +1613,6 @@ class FreshRSS_FreshRSSmods {
 		$feedNameEscaped = null;
 		$feedUrl = null;
 		$feedWebsite = null;
-		$feedUrlNorm = null;
-		$feedWebsiteNorm = null;
 
 		foreach ($rules as $rule) {
 			$val = $rule['value'];
@@ -1668,24 +1641,13 @@ class FreshRSS_FreshRSSmods {
 				}
 				continue;
 			}
-			if ($rule['type'] === 'url' && is_string($val)) {
-				$feedUrlNorm ??= self::normalizeUrlForMatch($feed->url());
-				if ($feedUrlNorm !== '' && $val === $feedUrlNorm) {
-					return true;
-				}
-				$feedWebsiteNorm ??= self::normalizeUrlForMatch($feed->website());
-				if ($feedWebsiteNorm !== '' && $val === $feedWebsiteNorm) {
-					return true;
-				}
-				continue;
-			}
 			if (is_string($val)) {
 				$feedUrl ??= mb_strtolower($feed->url(), 'UTF-8');
-				if (self::urlContainsIdentifier($feedUrl, $val)) {
+				if (str_contains($feedUrl, $val)) {
 					return true;
 				}
 				$feedWebsite ??= mb_strtolower($feed->website(), 'UTF-8');
-				if (self::urlContainsIdentifier($feedWebsite, $val)) {
+				if (str_contains($feedWebsite, $val)) {
 					return true;
 				}
 			}
