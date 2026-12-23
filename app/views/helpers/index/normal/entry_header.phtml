@@ -76,7 +76,7 @@
 		if ($topline_display_authors):
 			?> <span class="author"><?= implode(' · ', $this->entry->authors()) ?></span><?php
 		endif;
-		?><?= FreshRSS_FreshRSSmods::renderEntryLabels($this->entry) ?></a>
+		?><?= FreshRSS_FreshRSSmods::renderEntryLabels($this->entry, $this->entries ?? null) ?></a>
 		<?php
 		if ($topline_website !== 'none'):
 			?><div class="item website">
