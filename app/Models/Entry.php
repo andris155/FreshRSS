@@ -254,7 +254,6 @@ class FreshRSS_Entry extends Minz_Model {
 			$elink = $thumbnailAttribute['url'];
 			if (is_string($elink) && \SimplePie\Misc::is_remote_uri($elink) &&
 				($allowDuplicateEnclosures || !self::containsLink($content, $elink))) {
-				$elink = FreshRSS_FreshRSSmods::thumbnailUrl($elink);
 				$content .= <<<HTML
 					<figure class="enclosure">
 						<p class="enclosure-content">
@@ -297,13 +296,11 @@ class FreshRSS_Entry extends Minz_Model {
 
 			foreach ($thumbnails as $thumbnail) {
 				if (is_string($thumbnail) && \SimplePie\Misc::is_remote_uri($thumbnail)) {
-					$thumbnail = FreshRSS_FreshRSSmods::thumbnailUrl($thumbnail);
 					$content .= '<p><img class="enclosure-thumbnail" src="' . $thumbnail . '" alt="" title="' . $etitle . '" /></p>';
 				}
 			}
 
 			if (self::enclosureIsImage(['url' => $elink, 'length' => $length, 'medium' => $medium, 'type' => $mime])) {
-				$elink = FreshRSS_FreshRSSmods::thumbnailUrl($elink);
 				$content .= '<p class="enclosure-content"><img src="' . $elink . '" alt="" title="' . $etitle . '" /></p>';
 			} elseif ($medium === 'audio' || str_starts_with($mime, 'audio')) {
 				$content .= '<p class="enclosure-content"><audio preload="none" src="' . $elink
@@ -415,7 +412,6 @@ class FreshRSS_Entry extends Minz_Model {
 		// First, use the provided thumbnail, if any
 		if (is_string($thumbnail['url'] ?? null)) {
 			/** @var array{'url':string,'height'?:int,'width'?:int,'time'?:string} $thumbnail */
-			$thumbnail['url'] = FreshRSS_FreshRSSmods::thumbnailUrl($thumbnail['url']);
 			return $thumbnail;
 		}
 		if ($searchEnclosures) {
@@ -425,7 +421,7 @@ class FreshRSS_Entry extends Minz_Model {
 					foreach ($enclosure['thumbnails'] as $src) {
 						if (is_string($src)) {
 							return [
-								'url' => FreshRSS_FreshRSSmods::thumbnailUrl($src),
+								'url' => $src,
 								'medium' => 'image',
 							];
 						}
@@ -433,9 +429,6 @@ class FreshRSS_Entry extends Minz_Model {
 				}
 				// Third, check whether each enclosure itself is an appropriate image
 				if (self::enclosureIsImage($enclosure)) {
-					if (!empty($enclosure['url']) && is_string($enclosure['url'])) {
-						$enclosure['url'] = FreshRSS_FreshRSSmods::thumbnailUrl($enclosure['url']);
-					}
 					return $enclosure;
 				}
 			}
@@ -962,10 +955,6 @@ class FreshRSS_Entry extends Minz_Model {
 				Minz_Log::debug('Mark GUID as read: ' . $this->guid());
 				$this->_isRead(true);
 				Minz_ExtensionManager::callHook(Minz_HookType::EntryAutoRead, $this, 'same_guid_in_category');
-			}
-			if (!$this->isRead() && FreshRSS_FreshRSSmods::shouldMarkShortAsRead($this)) {
-				$this->_isRead(true);
-				Minz_ExtensionManager::callHook(Minz_HookType::EntryAutoRead, $this, 'youtube_short');
 			}
 		}
 		FreshRSS_Context::userConf()->applyFilterActions($this);
