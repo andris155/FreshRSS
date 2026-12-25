@@ -23,6 +23,7 @@ class FreshRSS_Entry extends Minz_Model {
 	private string $content;
 	private string $link;
 	private int $date;
+	private bool $hasExplicitDate;
 	private int $lastSeen = 0;
 	private ?int $lastModified = null;
 	private ?int $lastUserModified = null;
@@ -37,6 +38,8 @@ class FreshRSS_Entry extends Minz_Model {
 	private ?FreshRSS_Feed $feed;
 	/** @var array<string> */
 	private array $tags = [];
+	/** @var list<array{id:int,name:string}>|false Labels of the entry, or false while not yet fetched */
+	private array|false $labels = false;
 
 	/**
 	 * @param string|array<string> $tags
@@ -73,7 +76,7 @@ class FreshRSS_Entry extends Minz_Model {
 
 		$dao['attributes'] = empty($dao['attributes']) ? [] : json_decode($dao['attributes'], true);
 		if (is_array($dao['attributes'])) {
-			$dao['attributes'] = array_filter($dao['attributes'], 'is_string', ARRAY_FILTER_USE_KEY);
+			$dao['attributes'] = array_filter($dao['attributes'], is_string(...), ARRAY_FILTER_USE_KEY);
 		} else {
 			$dao['attributes'] = [];
 		}
@@ -146,12 +149,14 @@ class FreshRSS_Entry extends Minz_Model {
 	public function guid(): string {
 		return $this->guid;
 	}
-	public function title(): string {
-		$title = '';
-
+	public function title(bool $raw = false): string {
+		if ($raw) {
+			return $this->title;
+		}
 		if ($this->title === '') {
 			// used while fetching the article from feed and store it in the database
-			$title = $this->guid();
+			// The GUID of entries imported by older versions might not be HTML-encoded
+			$title = htmlspecialchars($this->guid, ENT_COMPAT, 'UTF-8', double_encode: false);
 		} else {
 			// used while fetching from the database
 			if ($this->title !== $this->guid) {
@@ -161,7 +166,8 @@ class FreshRSS_Entry extends Minz_Model {
 				$title = trim(mb_substr($content, 0, MAX_CHARS_EMPTY_FEED_TITLE, 'UTF-8'));
 
 				if ($title === '') {
-					$title = $this->guid();
+					// The GUID of entries imported by older versions might not be HTML-encoded
+					$title = htmlspecialchars($this->guid, ENT_COMPAT, 'UTF-8', double_encode: false);
 				} elseif (strlen($content) > strlen($title)) {
 					$title .= '…';
 				}
@@ -175,8 +181,7 @@ class FreshRSS_Entry extends Minz_Model {
 		return $this->authors(true);
 	}
 	/**
-	 * @phpstan-return ($asString is true ? string : array<string>)
-	 * @return string|array<string>
+	 * @return ($asString is true ? string : array<string>)
 	 */
 	public function authors(bool $asString = false): string|array {
 		if ($asString) {
@@ -254,6 +259,7 @@ class FreshRSS_Entry extends Minz_Model {
 			$elink = $thumbnailAttribute['url'];
 			if (is_string($elink) && \SimplePie\Misc::is_remote_uri($elink) &&
 				($allowDuplicateEnclosures || !self::containsLink($content, $elink))) {
+				$elink = FreshRSS_FreshRSSmods::thumbnailUrl($elink);
 				$content .= <<<HTML
 					<figure class="enclosure">
 						<p class="enclosure-content">
@@ -296,11 +302,14 @@ class FreshRSS_Entry extends Minz_Model {
 
 			foreach ($thumbnails as $thumbnail) {
 				if (is_string($thumbnail) && \SimplePie\Misc::is_remote_uri($thumbnail)) {
-					$content .= '<p><img class="enclosure-thumbnail" src="' . $thumbnail . '" alt="" title="' . $etitle . '" /></p>';
+					$thumbnail = FreshRSS_FreshRSSmods::thumbnailUrl($thumbnail);
+					// No title here: it is output once with the enclosure itself below, not once more for each thumbnail
+					$content .= '<p><img class="enclosure-thumbnail" src="' . $thumbnail . '" alt="" /></p>';
 				}
 			}
 
 			if (self::enclosureIsImage(['url' => $elink, 'length' => $length, 'medium' => $medium, 'type' => $mime])) {
+				$elink = FreshRSS_FreshRSSmods::thumbnailUrl($elink);
 				$content .= '<p class="enclosure-content"><img src="' . $elink . '" alt="" title="' . $etitle . '" /></p>';
 			} elseif ($medium === 'audio' || str_starts_with($mime, 'audio')) {
 				$content .= '<p class="enclosure-content"><audio preload="none" src="' . $elink
@@ -412,6 +421,7 @@ class FreshRSS_Entry extends Minz_Model {
 		// First, use the provided thumbnail, if any
 		if (is_string($thumbnail['url'] ?? null)) {
 			/** @var array{'url':string,'height'?:int,'width'?:int,'time'?:string} $thumbnail */
+			$thumbnail['url'] = FreshRSS_FreshRSSmods::thumbnailUrl($thumbnail['url']);
 			return $thumbnail;
 		}
 		if ($searchEnclosures) {
@@ -421,7 +431,7 @@ class FreshRSS_Entry extends Minz_Model {
 					foreach ($enclosure['thumbnails'] as $src) {
 						if (is_string($src)) {
 							return [
-								'url' => $src,
+								'url' => FreshRSS_FreshRSSmods::thumbnailUrl($src),
 								'medium' => 'image',
 							];
 						}
@@ -429,6 +439,9 @@ class FreshRSS_Entry extends Minz_Model {
 				}
 				// Third, check whether each enclosure itself is an appropriate image
 				if (self::enclosureIsImage($enclosure)) {
+					if (!empty($enclosure['url']) && is_string($enclosure['url'])) {
+						$enclosure['url'] = FreshRSS_FreshRSSmods::thumbnailUrl($enclosure['url']);
+					}
 					return $enclosure;
 				}
 			}
@@ -445,14 +458,15 @@ class FreshRSS_Entry extends Minz_Model {
 		if ($this->link === '' && !$raw) {
 			// Use the GUID as a fallback if it looks like a URL
 			if (filter_var($this->guid, FILTER_VALIDATE_URL, FILTER_NULL_ON_FAILURE) !== null) {
-				return $this->guid;
+				// The GUID of entries imported by older versions might not be HTML-encoded
+				return htmlspecialchars($this->guid, ENT_COMPAT, 'UTF-8', double_encode: false);
 			}
 		}
 		return $this->link;
 	}
 
 	/**
-	 * @phpstan-return ($raw is false ? string : int)
+	 * @return ($raw is false ? string : int)
 	 */
 	public function date(bool $raw = false): int|string {
 		if ($raw) {
@@ -460,6 +474,11 @@ class FreshRSS_Entry extends Minz_Model {
 		}
 		return timestamptodate($this->date);
 	}
+
+	public function explicitDate(): ?int {
+		return $this->hasExplicitDate ? $this->date : null;
+	}
+
 	public function machineReadableDate(): string {
 		return @date(DATE_ATOM, $this->date);
 	}
@@ -477,7 +496,7 @@ class FreshRSS_Entry extends Minz_Model {
 	}
 
 	/**
-	 * @phpstan-return ($raw is false ? string : ($microsecond is true ? string : int))
+	 * @return ($raw is false ? string : ($microsecond is true ? string : int))
 	 */
 	public function dateAdded(bool $raw = false, bool $microsecond = false): int|string {
 		if ($raw) {
@@ -523,8 +542,7 @@ class FreshRSS_Entry extends Minz_Model {
 	}
 
 	/**
-	 * @phpstan-return ($asString is true ? string : array<string>)
-	 * @return string|array<string>
+	 * @return ($asString is true ? string : array<string>)
 	 */
 	public function tags(bool $asString = false): array|string {
 		if ($asString) {
@@ -565,6 +583,7 @@ class FreshRSS_Entry extends Minz_Model {
 			$value = (string)$value;
 		}
 		$this->id = $value;
+		$this->labels = false;
 		if ($this->date_added == 0) {
 			$this->date_added = $value;
 		}
@@ -608,7 +627,8 @@ class FreshRSS_Entry extends Minz_Model {
 	/** @param int|numeric-string $value */
 	public function _date(int|string $value): void {
 		$value = (int)$value;
-		$this->date = $value > 1 ? $value : time();
+		$this->hasExplicitDate = $value > 1;
+		$this->date = $this->hasExplicitDate ? $value : time();
 	}
 
 	/**
@@ -666,84 +686,101 @@ class FreshRSS_Entry extends Minz_Model {
 		$this->tags = $value;
 	}
 
+	/**
+	 * Require a database query, so not supposed to be used in main cases.
+	 * Note that incoming articles (the main case of filter actions) do not have labels yet.
+	 * @return list<array{id:int,name:string}>
+	 */
+	private function labels(): array {
+		if ($this->labels === false) {
+			$this->labels = [];
+			if ($this->id !== '0') {
+				foreach (FreshRSS_Factory::createTagDao()->getTagsForEntry($this->id) as $label) {
+					if ($label['checked']) {
+						$this->labels[] = [
+							'id' => $label['id'],
+							'name' => $label['name'],
+						];
+					}
+				}
+			}
+		}
+		return $this->labels;
+	}
+
 	public function matches(FreshRSS_BooleanSearch $booleanSearch): bool {
 		static $databaseDao = null;
 		if (!($databaseDao instanceof FreshRSS_DatabaseDAO)) {
 			$databaseDao = FreshRSS_Factory::createDatabaseDAO();
 		}
 		$ok = true;
-		foreach ($booleanSearch->searches() as $filter) {
+		foreach ($booleanSearch->searches() as $i => $filter) {
 			if ($filter instanceof FreshRSS_BooleanSearch) {
 				// BooleanSearches are combined by AND (default) or OR or AND NOT (special cases) operators and are recursive
+				if ($ok && $i > 0 && in_array($filter->operator(), ['OR', 'OR NOT'], true)) {
+					return true;	// AND has precedence over OR
+				}
 				match ($filter->operator()) {
 					'AND' => $ok &= $this->matches($filter),
-					'OR' => $ok |= $this->matches($filter),
+					'OR' => $ok = $this->matches($filter),
 					'AND NOT' => $ok &= !$this->matches($filter),
-					'OR NOT' => $ok |= !$this->matches($filter),
+					'OR NOT' => $ok = !$this->matches($filter),
 					default => $ok &= $this->matches($filter),
 				};
 			} elseif ($filter instanceof FreshRSS_Search) {
 				// Searches are combined by OR and are not recursive
 				$ok = true;
 				if ($filter->getEntryIds() !== null) {
-					$ok &= in_array($this->id, $filter->getEntryIds(), true);
+					$ok &= $this->id !== '0' && in_array($this->id, $filter->getEntryIds(), true);
 				}
 				if ($ok && $filter->getNotEntryIds() !== null) {
-					$ok &= !in_array($this->id, $filter->getNotEntryIds(), true);
+					$ok &= $this->id !== '0' && !in_array($this->id, $filter->getNotEntryIds(), true);
 				}
 				if ($ok && $filter->getMinDate() !== null) {
-					$ok &= strnatcmp($this->id, $filter->getMinDate() . '000000') >= 0;
-				}
-				if ($ok && $filter->getNotMinDate() !== null) {
-					$ok &= strnatcmp($this->id, $filter->getNotMinDate() . '000000') < 0;
+					$ok &= $this->id !== '0' && strnatcmp($this->id, $filter->getMinDate() . '000000') >= 0;
 				}
 				if ($ok && $filter->getMaxDate() !== null) {
-					$ok &= strnatcmp($this->id, $filter->getMaxDate() . '000000') <= 0;
+					$ok &= $this->id !== '0' && strnatcmp($this->id, $filter->getMaxDate() . '000000') <= 0;
 				}
-				if ($ok && $filter->getNotMaxDate() !== null) {
-					$ok &= strnatcmp($this->id, $filter->getNotMaxDate() . '000000') > 0;
+				if ($ok && ($filter->getNotMinDate() !== null || $filter->getNotMaxDate() !== null)) {
+					$ok &= ($filter->getNotMinDate() !== null && strnatcmp($this->id, $filter->getNotMinDate() . '000000') < 0) ||
+						($filter->getNotMaxDate() !== null && strnatcmp($this->id, $filter->getNotMaxDate() . '000000') > 0);
 				}
 				if ($ok && $filter->getMinPubdate() !== null) {
 					$ok &= $this->date >= $filter->getMinPubdate();
 				}
-				if ($ok && $filter->getNotMinPubdate() !== null) {
-					$ok &= $this->date < $filter->getNotMinPubdate();
-				}
 				if ($ok && $filter->getMaxPubdate() !== null) {
 					$ok &= $this->date <= $filter->getMaxPubdate();
 				}
-				if ($ok && $filter->getNotMaxPubdate() !== null) {
-					$ok &= $this->date > $filter->getNotMaxPubdate();
+				if ($ok && ($filter->getNotMinPubdate() !== null || $filter->getNotMaxPubdate() !== null)) {
+					$ok &= ($filter->getNotMinPubdate() !== null && $this->date < $filter->getNotMinPubdate()) ||
+						($filter->getNotMaxPubdate() !== null && $this->date > $filter->getNotMaxPubdate());
 				}
 				if ($ok && $filter->getMinModifiedDate() !== null) {
 					$ok &= ($this->lastModified ?? 0) >= $filter->getMinModifiedDate();
 				}
-				if ($ok && $filter->getNotMinModifiedDate() !== null) {
-					$ok &= ($this->lastModified ?? 0) < $filter->getNotMinModifiedDate();
-				}
 				if ($ok && $filter->getMaxModifiedDate() !== null) {
 					$ok &= ($this->lastModified ?? 0) <= $filter->getMaxModifiedDate();
 				}
-				if ($ok && $filter->getNotMaxModifiedDate() !== null) {
-					$ok &= ($this->lastModified ?? 0) > $filter->getNotMaxModifiedDate();
+				if ($ok && ($filter->getNotMinModifiedDate() !== null || $filter->getNotMaxModifiedDate() !== null)) {
+					$ok &= ($filter->getNotMinModifiedDate() !== null && ($this->lastModified ?? 0) < $filter->getNotMinModifiedDate()) ||
+						($filter->getNotMaxModifiedDate() !== null && ($this->lastModified ?? 0) > $filter->getNotMaxModifiedDate());
 				}
 				if ($ok && $filter->getMinUserdate() !== null) {
 					$ok &= ($this->lastUserModified ?? 0) >= $filter->getMinUserdate();
 				}
-				if ($ok && $filter->getNotMinUserdate() !== null) {
-					$ok &= ($this->lastUserModified ?? 0) < $filter->getNotMinUserdate();
-				}
 				if ($ok && $filter->getMaxUserdate() !== null) {
 					$ok &= ($this->lastUserModified ?? 0) <= $filter->getMaxUserdate();
 				}
-				if ($ok && $filter->getNotMaxUserdate() !== null) {
-					$ok &= ($this->lastUserModified ?? 0) > $filter->getNotMaxUserdate();
+				if ($ok && ($filter->getNotMinUserdate() !== null || $filter->getNotMaxUserdate() !== null)) {
+					$ok &= ($filter->getNotMinUserdate() !== null && ($this->lastUserModified ?? 0) < $filter->getNotMinUserdate()) ||
+						($filter->getNotMaxUserdate() !== null && ($this->lastUserModified ?? 0) > $filter->getNotMaxUserdate());
 				}
 				if ($ok && $filter->getFeedIds() !== null) {
-					$ok &= in_array($this->feedId, $filter->getFeedIds(), true);
+					$ok &= $this->feedId !== 0 && in_array($this->feedId, $filter->getFeedIds(), true);
 				}
 				if ($ok && $filter->getNotFeedIds() !== null) {
-					$ok &= !in_array($this->feedId, $filter->getNotFeedIds(), true);
+					$ok &= $this->feedId !== 0 && !in_array($this->feedId, $filter->getNotFeedIds(), true);
 				}
 				if ($ok && $filter->getCategoryIds() !== null) {
 					$ok &= in_array($this->feed()?->categoryId(), $filter->getCategoryIds(), true);
@@ -903,6 +940,39 @@ class FreshRSS_Entry extends Minz_Model {
 						$ok &= ($this->regexMatch($needle, $this->title, $booleanSearch) === 0 && $this->regexMatch($needle, $this->content, $booleanSearch) === 0);
 					}
 				}
+				// Labels are not supposed to be used in this function, but implemented here for flexibility, though with slow DB lookup
+				if ($ok && $filter->getLabelIds() !== null) {
+					$labelIds = array_column($this->labels(), 'id');
+					foreach ($filter->getLabelIds() as $label_ids) {
+						if ($label_ids === '*') {
+							$ok &= $labelIds !== [];
+						} else {
+							$ok &= array_intersect($labelIds, $label_ids) !== [];
+						}
+					}
+				}
+				if ($ok && $filter->getNotLabelIds() !== null) {
+					$labelIds = array_column($this->labels(), 'id');
+					foreach ($filter->getNotLabelIds() as $label_ids) {
+						if ($label_ids === '*') {
+							$ok &= $labelIds === [];
+						} else {
+							$ok &= array_intersect($labelIds, $label_ids) === [];
+						}
+					}
+				}
+				if ($ok && $filter->getLabelNames() !== null) {
+					$labelNames = array_column($this->labels(), 'name');
+					foreach ($filter->getLabelNames() as $label_names) {
+						$ok &= array_intersect($labelNames, $label_names) !== [];
+					}
+				}
+				if ($ok && $filter->getNotLabelNames() !== null) {
+					$labelNames = array_column($this->labels(), 'name');
+					foreach ($filter->getNotLabelNames() as $label_names) {
+						$ok &= array_intersect($labelNames, $label_names) === [];
+					}
+				}
 				if ($ok) {
 					return true;
 				}
@@ -956,6 +1026,10 @@ class FreshRSS_Entry extends Minz_Model {
 				$this->_isRead(true);
 				Minz_ExtensionManager::callHook(Minz_HookType::EntryAutoRead, $this, 'same_guid_in_category');
 			}
+			if (!$this->isRead() && FreshRSS_FreshRSSmods::shouldMarkShortAsRead($this)) {
+				$this->_isRead(true);
+				Minz_ExtensionManager::callHook(Minz_HookType::EntryAutoRead, $this, 'youtube_short');
+			}
 		}
 		FreshRSS_Context::userConf()->applyFilterActions($this);
 		$feed->category()?->applyFilterActions($this);
@@ -993,10 +1067,21 @@ class FreshRSS_Entry extends Minz_Model {
 		}
 
 		$cachePath = $feed->cacheFilename($url . '#' . $feed->pathEntries());
-		$response = FreshRSS_http_Util::httpGet($url, $cachePath, 'html', $feed->attributes(), $feed->curlOptions());
+		$attributes = $feed->attributes();
+		$curlOptions = $feed->curlOptions();
+		$feedUrl = htmlspecialchars_decode($feed->url(), ENT_QUOTES);
+		// Articles on another origin than the feed:
+		// do not send the feed’s credentials, cookies, HTTP headers and POST data there
+		if (is_array($attributes['curl_params'] ?? null)) {
+			$attributes['curl_params'] = \SimplePie\Misc::curl_options_for_origin(
+				array_filter($attributes['curl_params'], is_int(...), ARRAY_FILTER_USE_KEY), $feedUrl, $url);
+		}
+		$curlOptions = \SimplePie\Misc::curl_options_for_origin($curlOptions, $feedUrl, $url);
+		$response = FreshRSS_http_Util::httpGet($url, $cachePath, 'html', $attributes, $curlOptions);
 		$html = $response['body'];
 		if ($html !== '') {
 			$doc = Dom\HTMLDocument::createFromString($html, LIBXML_NOERROR);
+			$doc->characterSet = 'UTF-8';
 
 			// Account for HTTP redirections
 			$url = $response['effective_url'] ?: $url;
@@ -1025,9 +1110,10 @@ class FreshRSS_Entry extends Minz_Model {
 			}
 			if ($base === '') {
 				$base = $url;
-			} elseif (str_starts_with($base, '//')) {
-				//Protocol-relative URLs "//www.example.net"
-				$base = (parse_url($url, PHP_URL_SCHEME) ?? 'https') . ':' . $base;
+			} else {
+				$resolvedBase = \SimplePie\Misc::absolutize_url($base, $url);
+				$baseScheme = is_string($resolvedBase) ? strtolower((string)(parse_url($resolvedBase, PHP_URL_SCHEME) ?? '')) : '';
+				$base = ($resolvedBase !== false && ($baseScheme === 'http' || $baseScheme === 'https')) ? $resolvedBase : $url;
 			}
 
 			$html = '';
@@ -1072,6 +1158,7 @@ class FreshRSS_Entry extends Minz_Model {
 				// Remove unwanted elements again after sanitizing, for CSS selectors to also match sanitized content
 				$modified = false;
 				$doc = Dom\HTMLDocument::createFromString($html, LIBXML_NOERROR);
+				$doc->characterSet = 'UTF-8';
 				$filterednodeList = $doc->querySelectorAll($path_entries_filter);
 				foreach ($filterednodeList as $filterednode) {
 					if (!($filterednode instanceof Dom\Element) || $filterednode->ownerDocument !== $doc || $filterednode->parentNode === null) {
@@ -1143,6 +1230,7 @@ class FreshRSS_Entry extends Minz_Model {
 		} elseif (trim($feed->attributeString('path_entries_filter') ?? '') !== '') {
 			$originalContent = $this->attributeString('original_content') ?? $this->content;
 			$doc = Dom\HTMLDocument::createFromString($originalContent, LIBXML_NOERROR | Dom\HTML_NO_DEFAULT_NS);
+			$doc->characterSet = 'UTF-8';
 			$pathEntriesFilter = $feed->attributeString('path_entries_filter');
 			$filterednodeList = $doc->querySelectorAll($pathEntriesFilter);
 			foreach ($filterednodeList as $filterednode) {
@@ -1275,10 +1363,12 @@ class FreshRSS_Entry extends Minz_Model {
 			$item['title'] = escapeToUnicodeAlternative($this->title(), false);
 			unset($item['alternate'][0]['type']);
 			$item['summary'] = [
-				'content' => mb_strcut($this->content($feed?->attributeBoolean('display_enclosures') ?? true), 0, self::API_MAX_COMPAT_CONTENT_LENGTH, 'UTF-8'),
+				'content' => mb_strcut($this->attributeString('diff')
+					?? $this->content($feed?->attributeBoolean('display_enclosures') ?? true), 0, self::API_MAX_COMPAT_CONTENT_LENGTH, 'UTF-8'),
 			];
 		} else {
 			$item['content'] = [
+				// No diff here, export full content.
 				'content' => $this->content(false),
 			];
 		}
@@ -1289,7 +1379,7 @@ class FreshRSS_Entry extends Minz_Model {
 			$item['categories'][] = 'user/-/label/' . htmlspecialchars_decode($category->name(), ENT_QUOTES);
 		}
 		if ($feed !== null) {
-			$item['origin']['htmlUrl'] = htmlspecialchars_decode($feed->website());
+			$item['origin']['htmlUrl'] = htmlspecialchars_decode($feed->website(includeCredentials: false));
 			$item['origin']['title'] = $feed->name();	//EasyRSS
 			if ($mode === 'compat') {
 				$item['origin']['title'] = escapeToUnicodeAlternative($feed->name(), true);
@@ -1308,7 +1398,7 @@ class FreshRSS_Entry extends Minz_Model {
 		foreach ($this->enclosures() as $enclosure) {
 			if (!empty($enclosure['url'])) {
 				$media = [
-						'href' => $enclosure['url'],
+						'href' => htmlspecialchars_decode($enclosure['url'], ENT_QUOTES),
 						'type' => $enclosure['type'] ?? $enclosure['medium'] ??
 							(self::enclosureIsImage($enclosure) ? 'image' : ''),
 					];
@@ -1319,7 +1409,7 @@ class FreshRSS_Entry extends Minz_Model {
 			}
 		}
 		$author = $this->authors(true);
-		$author = trim($author, '; ');
+		$author = ltrim($author, '; ');
 		if ($author != '') {
 			if ($mode === 'compat') {
 				$item['author'] = escapeToUnicodeAlternative($author, false);
